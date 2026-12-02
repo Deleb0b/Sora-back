@@ -1,0 +1,19 @@
+node_modules
+dist
+.env
+*.local
+*.log
+
+# Base de datos local de desarrollo
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+
+# Correos de prueba (NOTIFICATIONS_DRY_RUN)
+.correos/

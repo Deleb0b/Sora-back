@@ -1,0 +1,101 @@
+import { sql } from 'drizzle-orm';
+import { pathToFileURL } from 'node:url';
+import { config } from '../config.js';
+import { hashPassword } from '../lib/password.js';
+import type { SosAlert } from '../schemas/alert.schema.js';
+import { createDb, runMigrations, type Db } from './client.js';
+import { DEFAULT_SETTINGS } from './defaults.js';
+import { alerts, contacts, sessions, settings, users, type AlertRow, type ContactRow } from './schema.js';
+
+/**
+ * Datos de demostración (los mismos que la API simulada del front, src/mocks/db.ts):
+ *
+ *   demo@sora.app    / sora1234   3 contactos y 34 alertas (correos @example.com: dominio reservado,
+ *                                 nunca le llegan a nadie)
+ *   prueba@sora.app  / sora1234   cuenta vacía (sirve para ver que cada usuaria solo ve lo suyo)
+ *
+ * Son credenciales de desarrollo: NUNCA se cargan en producción.
+ *
+ *   npm run db:seed    borra todos los datos y carga estos
+ *   npm run db:reset   además borra las tablas y aplica las migraciones desde cero
+ */
+
+export const DEMO_PASSWORD = 'sora1234';
+export const DEMO_USERS = {
+  demo: { id: 'u-demo', name: 'Demo Sora', email: 'demo@sora.app' },
+  prueba: { id: 'u-prueba', name: 'Cuenta de prueba', email: 'prueba@sora.app' },
+} as const;
+
+const minutesAgo = (m: number) => new Date(Date.now() - m * 60_000).toISOString();
+
+function demoContacts(userId: string): ContactRow[] {
+  // invitedAt null: los contactos de demostración no recibieron invitación (son @example.com).
+  const contacts: Omit<ContactRow, 'invitedAt'>[] = [
+    { id: 'c-1', userId, name: 'Mamá', email: 'mama@example.com', phone: '4431234567', relation: 'familia', isPrimary: true, available: true, createdAt: minutesAgo(60 * 24 * 30) },
+    { id: 'c-2', userId, name: 'Fer López', email: 'fer@example.com', phone: '4439876543', relation: 'amistad', isPrimary: false, available: true, createdAt: minutesAgo(60 * 24 * 12) },
+    { id: 'c-3', userId, name: 'Ana Ruiz', email: 'ana@example.com', phone: '4435550101', relation: 'trabajo', isPrimary: false, available: false, createdAt: minutesAgo(60 * 24 * 3) },
+  ];
+  return contacts.map((c) => ({ ...c, invitedAt: null }));
+}
+
+function demoAlerts(userId: string): AlertRow[] {
+  const messages = ['Necesito ayuda, esta es mi ubicación.', 'Me siento insegura, por favor llámame.', 'Alerta de prueba.'];
+  const statuses: SosAlert['status'][] = ['resuelta', 'cancelada', 'resuelta', 'enviada'];
+  // 34 alertas espaciadas ~1.5 días para que el historial tenga varias páginas.
+  return Array.from({ length: 34 }, (_, i) => {
+    const hasLocation = i % 3 !== 0;
+    return {
+      id: `alerta-${34 - i}`,
+      userId,
+      createdAt: minutesAgo(90 + i * 2_100),
+      status: i === 0 ? 'resuelta' : statuses[i % statuses.length]!,
+      message: messages[i % messages.length]!,
+      lat: hasLocation ? 19.7008 + i * 0.001 : null,
+      lng: hasLocation ? -101.1844 - i * 0.001 : null,
+      contactsNotified: (i % 3) + 1,
+    };
+  });
+}
+
+export async function seed(db: Db) {
+  const passwordHash = await hashPassword(DEMO_PASSWORD);
+  const createdAt = minutesAgo(60 * 24 * 60);
+  const { demo, prueba } = DEMO_USERS;
+
+  db.transaction((tx) => {
+    for (const table of [sessions, alerts, contacts, settings, users]) tx.delete(table).run();
+    tx.insert(users)
+      .values([demo, prueba].map((u) => ({ ...u, passwordHash, createdAt })))
+      .run();
+    tx.insert(settings)
+      .values([demo, prueba].map((u) => ({ userId: u.id, ...DEFAULT_SETTINGS })))
+      .run();
+    tx.insert(contacts).values(demoContacts(demo.id)).run();
+    tx.insert(alerts).values(demoAlerts(demo.id)).run();
+  });
+}
+
+/** Borra TODAS las tablas (incluida la de migraciones) para volver a crearlas. */
+function dropAllTables(db: Db) {
+  const tables = db.all<{ name: string }>(
+    sql`select name from sqlite_master where type = 'table' and name not like 'sqlite_%'`,
+  );
+  db.run(sql`pragma foreign_keys = off`);
+  for (const { name } of tables) db.run(sql.raw(`drop table if exists "${name.replaceAll('"', '""')}"`));
+  db.run(sql`pragma foreign_keys = on`);
+}
+
+// Ejecutado directamente: `npm run db:seed` o `npm run db:reset` (con --reset).
+if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
+  if (process.env.NODE_ENV === 'production') {
+    console.error('No se cargan datos de demostración en producción.');
+    process.exit(1);
+  }
+  const db = createDb(config.databaseUrl);
+  if (process.argv.includes('--reset')) dropAllTables(db);
+  runMigrations(db);
+  await seed(db);
+  db.close();
+  console.log(`Datos de demostración cargados en ${config.databaseUrl}`);
+  console.log(`Cuentas: ${DEMO_USERS.demo.email} y ${DEMO_USERS.prueba.email} (contraseña: ${DEMO_PASSWORD})`);
+}
