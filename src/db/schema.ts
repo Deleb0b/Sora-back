@@ -50,22 +50,26 @@ export const contacts = sqliteTable(
       .notNull()
       .references(() => users.id, { onDelete: 'cascade' }),
     name: text('name').notNull(),
-    /** A donde llegan las alertas. Null en contactos creados antes de que fuera obligatorio. */
-    email: text('email'),
     /** Opcional: sus funciones (llamadas, WhatsApp/SMS) están en proceso. */
     phone: text('phone'),
     relation: text('relation', { enum: RELATIONS }).notNull(),
     isPrimary: integer('is_primary', { mode: 'boolean' }).notNull().default(false),
     available: integer('available', { mode: 'boolean' }).notNull().default(true),
     createdAt: text('created_at').notNull(),
-    /** Cuándo le llegó el correo de bienvenida («X te agregó a su red»). Null = todavía no. */
-    invitedAt: text('invited_at'),
+    /**
+     * Telegram: el contacto abre t.me/<bot>?start=<telegramLinkToken> y pulsa «Iniciar»; el bot guarda
+     * su chat. Sin chat no recibe alertas. El token se borra al usarse (un enlace sirve una vez).
+     */
+    telegramChatId: text('telegram_chat_id'),
+    telegramLinkToken: text('telegram_link_token'),
+    telegramLinkedAt: text('telegram_linked_at'),
   },
-  // Correo y teléfono no se repiten dentro de la red de una usuaria (sí entre usuarias distintas).
+  // El teléfono no se repite dentro de la red de una usuaria (sí entre usuarias distintas).
   // SQLite permite varios NULL en un índice único, así que los contactos sin teléfono no chocan.
   (t) => [
     uniqueIndex('contacts_user_phone_unique').on(t.userId, t.phone),
-    uniqueIndex('contacts_user_email_unique').on(t.userId, t.email),
+    uniqueIndex('contacts_telegram_link_token_unique').on(t.telegramLinkToken),
+    index('contacts_telegram_chat_idx').on(t.telegramChatId),
   ],
 );
 
@@ -86,13 +90,14 @@ export const alerts = sqliteTable(
   (t) => [index('alerts_user_created_idx').on(t.userId, t.createdAt, t.id)],
 );
 
-export const DELIVERY_CHANNELS = ['email', 'whatsapp'] as const;
+/** telegram: canal de los avisos. whatsapp: en proceso. (Las filas antiguas pueden decir 'email'.) */
+export const DELIVERY_CHANNELS = ['telegram', 'whatsapp'] as const;
 export const DELIVERY_KINDS = ['alerta', 'a_salvo'] as const;
 export const DELIVERY_STATUSES = ['pendiente', 'enviado', 'fallido'] as const;
 
 /**
  * Un aviso a un contacto por un canal: uno al enviar la alerta (`alerta`) y otro al pulsar
- * «Estoy a salvo» (`a_salvo`). Se guardan el nombre y la dirección (correo o teléfono) tal como
+ * «Estoy a salvo» (`a_salvo`). Se guardan el nombre y la dirección (chat de Telegram o teléfono) tal como
  * estaban en ese momento, así el registro no cambia si después se edita o elimina el contacto.
  */
 export const alertDeliveries = sqliteTable(
@@ -105,11 +110,11 @@ export const alertDeliveries = sqliteTable(
     contactId: text('contact_id').references(() => contacts.id, { onDelete: 'set null' }),
     contactName: text('contact_name').notNull(),
     channel: text('channel', { enum: DELIVERY_CHANNELS }).notNull(),
-    /** Correo (email) o teléfono de 10 dígitos (whatsapp). */
+    /** Chat de Telegram (telegram) o teléfono de 10 dígitos (whatsapp). */
     address: text('address').notNull(),
     kind: text('kind', { enum: DELIVERY_KINDS }).notNull(),
     status: text('status', { enum: DELIVERY_STATUSES }).notNull(),
-    /** Id del mensaje en el proveedor (Message-ID del correo, SID de Twilio…). */
+    /** Id del mensaje en el proveedor (message_id de Telegram, SID de Twilio…). */
     providerId: text('provider_id'),
     error: text('error'),
     createdAt: text('created_at').notNull(),

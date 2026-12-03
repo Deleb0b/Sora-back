@@ -2,6 +2,7 @@ import { sql } from 'drizzle-orm';
 import { pathToFileURL } from 'node:url';
 import { config } from '../config.js';
 import { hashPassword } from '../lib/password.js';
+import { newLinkToken } from '../notifications/telegramBot.js';
 import type { SosAlert } from '../schemas/alert.schema.js';
 import { createDb, runMigrations, type Db } from './client.js';
 import { DEFAULT_SETTINGS } from './defaults.js';
@@ -10,8 +11,7 @@ import { alerts, contacts, sessions, settings, users, type AlertRow, type Contac
 /**
  * Datos de demostración (los mismos que la API simulada del front, src/mocks/db.ts):
  *
- *   demo@sora.app    / sora1234   3 contactos y 34 alertas (correos @example.com: dominio reservado,
- *                                 nunca le llegan a nadie)
+ *   demo@sora.app    / sora1234   3 contactos (sin vincular a Telegram) y 34 alertas
  *   prueba@sora.app  / sora1234   cuenta vacía (sirve para ver que cada usuaria solo ve lo suyo)
  *
  * Son credenciales de desarrollo: NUNCA se cargan en producción.
@@ -29,13 +29,14 @@ export const DEMO_USERS = {
 const minutesAgo = (m: number) => new Date(Date.now() - m * 60_000).toISOString();
 
 function demoContacts(userId: string): ContactRow[] {
-  // invitedAt null: los contactos de demostración no recibieron invitación (son @example.com).
-  const contacts: Omit<ContactRow, 'invitedAt'>[] = [
-    { id: 'c-1', userId, name: 'Mamá', email: 'mama@example.com', phone: '4431234567', relation: 'familia', isPrimary: true, available: true, createdAt: minutesAgo(60 * 24 * 30) },
-    { id: 'c-2', userId, name: 'Fer López', email: 'fer@example.com', phone: '4439876543', relation: 'amistad', isPrimary: false, available: true, createdAt: minutesAgo(60 * 24 * 12) },
-    { id: 'c-3', userId, name: 'Ana Ruiz', email: 'ana@example.com', phone: '4435550101', relation: 'trabajo', isPrimary: false, available: false, createdAt: minutesAgo(60 * 24 * 3) },
-  ];
-  return contacts.map((c) => ({ ...c, invitedAt: null }));
+  // Sin vincular a Telegram: cada uno tiene su enlace para probar el flujo de «Compartir enlace».
+  // Nunca se inventan chats: un aviso a un chat falso iría a dar a otra persona o fallaría.
+  const base = [
+    { id: 'c-1', name: 'Mamá', phone: '4431234567', relation: 'familia', isPrimary: true, available: true, createdAt: minutesAgo(60 * 24 * 30) },
+    { id: 'c-2', name: 'Fer López', phone: '4439876543', relation: 'amistad', isPrimary: false, available: true, createdAt: minutesAgo(60 * 24 * 12) },
+    { id: 'c-3', name: 'Ana Ruiz', phone: '4435550101', relation: 'trabajo', isPrimary: false, available: false, createdAt: minutesAgo(60 * 24 * 3) },
+  ] as const;
+  return base.map((c) => ({ ...c, userId, telegramChatId: null, telegramLinkedAt: null, telegramLinkToken: newLinkToken() }));
 }
 
 function demoAlerts(userId: string): AlertRow[] {

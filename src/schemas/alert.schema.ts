@@ -22,9 +22,9 @@ export const sendAlertInputSchema = z.object({
 });
 
 /**
- * Resumen de los avisos a la red (hoy por correo). `enviados` = el servidor de correo aceptó el
- * mensaje (no confirma que se leyó). null si el servidor no tiene ningún canal configurado
- * (API simulada o desarrollo sin correo).
+ * Resumen de los avisos a la red (por Telegram). `enviados` = Telegram aceptó el mensaje (no
+ * confirma que se leyó). null si el servidor no tiene ningún canal configurado (API simulada o
+ * desarrollo sin bot).
  */
 export const deliverySummarySchema = z.object({
   enviados: z.number().int().nonnegative(),

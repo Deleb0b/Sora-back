@@ -1,0 +1,37 @@
+# Blueprint de Render (https://render.com/docs/blueprint-spec).
+# En Render: New → Blueprint → elegir el repo Sora-back. Crea el servicio con esta configuración y pide
+# las variables marcadas con `sync: false` (secretos que no van en el repo).
+#
+# Plan gratis, SOLO PARA DEMO:
+# - El disco no es persistente: la base SQLite se borra en cada reinicio o publicación. Con
+#   SEED_DEMO_IF_EMPTY=true se recargan solas las cuentas de demostración.
+# - El servicio se duerme tras ~15 min sin peticiones y tarda ~1 min en despertar. Un «ping» externo a
+#   /health cada 10 min lo mantiene despierto (ver README).
+services:
+  - type: web
+    name: sora-back
+    runtime: node
+    plan: free
+    # NODE_ENV=production haría que npm ci omitiera TypeScript (devDependency) y el build fallaría.
+    buildCommand: npm ci --include=dev && npm run build
+    # Aplica las migraciones al arrancar y registra el webhook de Telegram (RENDER_EXTERNAL_URL).
+    startCommand: npm start
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: "22"
+      - key: DATABASE_URL
+        value: sora.db
+      - key: SEED_DEMO_IF_EMPTY
+        value: "true"
+      - key: LOG_LEVEL
+        value: info
+      # Secretos y datos que se escriben en el panel de Render al crear el servicio:
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      # Dominio del front en Vercel, p. ej. https://sora-front.vercel.app,https://sora-front-*.vercel.app
+      - key: CORS_ORIGINS
+        sync: false

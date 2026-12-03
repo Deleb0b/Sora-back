@@ -7,21 +7,20 @@ import { alertDeliveries, alerts, contacts, users, type AlertRow } from '../db/s
 import { HttpError, notFound, parseInput } from '../lib/errors.js';
 import { createId } from '../lib/ids.js';
 import type { AlertNotifier, DeliveryChannel } from '../notifications/alertNotifier.js';
-import { alertEmail, LOGO_ATTACHMENT, safeEmail, type EmailSenderInfo } from '../notifications/emailTemplates.js';
+import { alertTelegram, safeTelegram, type SenderInfo } from '../notifications/telegramMessages.js';
 import { alertMessage, safeMessage } from '../notifications/messages.js';
 import { sendAlertInputSchema, type AlertPage, type DeliverySummary, type SosAlert } from '../schemas/alert.schema.js';
 
 /**
  * Alertas SOS de la usuaria autenticada (requiere sesión).
  *   GET  /alerts?cursor&limit     historial, más recientes primero, paginado por cursor
- *   POST /alerts                  enviar una alerta (y avisar a la red por correo)
+ *   POST /alerts                  enviar una alerta (y avisar a la red por Telegram)
  *   POST /alerts/:id/resolve      «Estoy a salvo»: marca la alerta como resuelta y avisa a la red
  *
  * El cursor es opaco para el front: codifica (createdAt, id) del último elemento de la página,
  * así la paginación no se descuadra si llegan alertas nuevas mientras se navega.
  *
- * Los avisos se envían DESPUÉS de responder (AlertNotifier): el botón SOS no espera al servidor de
- * correo. Por eso la respuesta de POST /alerts trae `notifications.pendientes`; el historial
+ * Los avisos se envían DESPUÉS de responder (AlertNotifier): el botón SOS no espera a Telegram. Por eso la respuesta de POST /alerts trae `notifications.pendientes`; el historial
  * muestra el resultado.
  */
 
@@ -75,27 +74,27 @@ export const alertsRoutes: FastifyPluginCallback<{ db: Db; notifier: AlertNotifi
     return result;
   }
 
-  const senderInfo = (userId: string): EmailSenderInfo => {
-    const user = db.select({ name: users.name, email: users.email, phone: users.phone }).from(users).where(eq(users.id, userId)).get();
+  const senderInfo = (userId: string): SenderInfo => {
+    const user = db.select({ name: users.name, phone: users.phone }).from(users).where(eq(users.id, userId)).get();
     if (!user) throw new HttpError(401, 'Tu sesión terminó. Vuelve a entrar.');
     return user;
   };
 
-  /** Contactos que reciben avisos: los que tienen correo (el teléfono está «en proceso»). */
+  /** Contactos que reciben avisos: los vinculados a Telegram (el teléfono está «en proceso»). */
   const reachableCount = (userId: string) =>
     db
       .select({ n: count() })
       .from(contacts)
-      .where(and(eq(contacts.userId, userId), isNotNull(contacts.email)))
+      .where(and(eq(contacts.userId, userId), isNotNull(contacts.telegramChatId)))
       .get()?.n ?? 0;
 
-  /** Crea un aviso `pendiente` por contacto y canal activo (correo → email; WhatsApp → teléfono). */
+  /** Crea un aviso `pendiente` por contacto y canal activo (Telegram → su chat; WhatsApp → teléfono). */
   function queueDeliveries(userId: string, alertId: string, kind: 'alerta' | 'a_salvo', now: string) {
     const channels = notifier.channels;
     if (channels.length === 0) return 0;
     const network = db.select().from(contacts).where(eq(contacts.userId, userId)).all();
     const rows = network.flatMap((c) => {
-      const address: Record<DeliveryChannel, string | null> = { email: c.email, whatsapp: c.phone };
+      const address: Record<DeliveryChannel, string | null> = { telegram: c.telegramChatId, whatsapp: c.phone };
       return channels
         .filter((channel) => address[channel])
         .map((channel) => ({
@@ -173,10 +172,7 @@ export const alertsRoutes: FastifyPluginCallback<{ db: Db; notifier: AlertNotifi
     if (queued > 0) {
       const sender = senderInfo(userId);
       notifier.notify(row.id, 'alerta', (delivery) => ({
-        email: {
-          ...alertEmail({ sender, contactName: delivery.contactName, message: input.message, location: input.location, createdAt: now }),
-          attachments: [LOGO_ATTACHMENT],
-        },
+        telegram: alertTelegram({ sender, contactName: delivery.contactName, message: input.message, location: input.location, createdAt: now }),
         whatsapp: alertMessage({ sender, message: input.message, location: input.location, createdAt: now }),
       }));
     }
@@ -205,10 +201,7 @@ export const alertsRoutes: FastifyPluginCallback<{ db: Db; notifier: AlertNotifi
     if (queued > 0) {
       const sender = senderInfo(userId);
       notifier.notify(row.id, 'a_salvo', (delivery) => ({
-        email: {
-          ...safeEmail({ sender, contactName: delivery.contactName, resolvedAt: now }),
-          attachments: [LOGO_ATTACHMENT],
-        },
+        telegram: safeTelegram({ sender, contactName: delivery.contactName, resolvedAt: now }),
         whatsapp: safeMessage({ sender, resolvedAt: now }),
       }));
     }
