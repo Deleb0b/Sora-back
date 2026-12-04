@@ -6,7 +6,7 @@ API REST de **Sora**. Implementa el mismo contrato que la API simulada del front
 **Stack:** Node 22+ · TypeScript · Fastify 5 · Zod 4 (los mismos esquemas del front) · Drizzle ORM · SQLite (better-sqlite3).
 
 **Estado:** Fase 3 en curso. Hay cuentas con correo y contraseña, cada usuaria solo ve sus contactos, alertas y
-ajustes, y las alertas y «Estoy a salvo» se envían **por correo** (Gmail) a cada contacto. WhatsApp/SMS: en proceso.
+ajustes, y las alertas y «Estoy a salvo» se envían **por Telegram** a cada contacto vinculado. WhatsApp/SMS: en proceso.
 
 ---
 
@@ -18,11 +18,12 @@ npm run db:setup   # crea sora.db desde cero, aplica migraciones y carga los dat
 npm run dev        # http://localhost:3000, se reinicia al guardar
 ```
 
-Cuentas de demostración (solo desarrollo; el seed se niega a correr con `NODE_ENV=production`):
+Cuentas de demostración (`npm run db:seed` se niega a correr con `NODE_ENV=production`; en Render las carga
+`SEED_DEMO_IF_EMPTY=true` cuando la base arranca vacía):
 
 | Correo | Contraseña | Datos |
 |---|---|---|
-| `demo@sora.app` | `sora1234` | 3 contactos y 34 alertas |
+| `demo@sora.app` | `sora1234` | 3 contactos (sin vincular a Telegram) y 34 alertas |
 | `prueba@sora.app` | `sora1234` | vacía, para comprobar que cada cuenta ve solo lo suyo |
 
 La API simulada del front tiene las mismas cuentas.
@@ -73,8 +74,10 @@ uno que no existe, para no revelar que existe.
 | Método | Ruta | Respuesta | Errores |
 |---|---|---|---|
 | GET | `/contacts` | `Contact[]` (la principal primero, luego por antigüedad) | |
-| POST | `/contacts` | `201 Contact` (el primero es la principal). `email` obligatorio, `phone` opcional. Envía la invitación y devuelve `invitedAt` | 400, 409 correo o teléfono repetido, 422 más de 5 |
-| POST | `/contacts/:id/invite` | `Contact` con `invitedAt` actualizado: reenvía la invitación | 400 sin correo, 404, 429 enviada hace menos de 5 min, 502 no salió, 503 sin correo configurado |
+| POST | `/contacts` | `201 Contact` (el primero es la principal). `phone` opcional. Trae `telegram.link` para vincularlo | 400, 409 teléfono repetido, 422 más de 5 |
+| POST | `/contacts/:id/telegram/link` | `Contact` con un enlace nuevo (el anterior deja de servir) | 404, 409 ya vinculado |
+| DELETE | `/contacts/:id/telegram` | `Contact` desvinculado, con enlace nuevo | 404 |
+| POST | `/telegram/webhook` | Pública. La llama Telegram con la cabecera `X-Telegram-Bot-Api-Secret-Token` | 401 sin el secreto |
 | PATCH | `/contacts/:id` | `Contact` (`isPrimary: true` desmarca a la anterior) | 400, 404, 409 |
 | DELETE | `/contacts/:id` | `204` (si era la principal, la hereda la siguiente más antigua) | 404 |
 | GET | `/alerts?cursor&limit` | `{ items, nextCursor, total }`, las más recientes primero | 400 cursor inválido o `limit` fuera de 1–50 |
@@ -89,46 +92,46 @@ Todos los errores tienen la forma que espera `ApiError` en el front:
 { "message": "Revisa los datos marcados.", "fieldErrors": { "phone": "El teléfono debe tener 10 dígitos." } }
 ```
 
-### Avisos por correo
+### Avisos por Telegram
 
-- Al enviar una alerta se crea una fila `pendiente` en `alert_deliveries` por cada contacto **con correo** y
-  **se responde de inmediato**: el botón SOS no espera al servidor de correo. Después `AlertNotifier` envía los
-  correos en paralelo y marca cada uno como `enviado` o `fallido`. Un correo que falla no afecta a los demás.
-- «Estoy a salvo» (`POST /alerts/:id/resolve`) hace lo mismo con un correo de «ya está a salvo». Si se pulsa dos
-  veces, no se reenvía.
-- Cada correo saluda al contacto por su nombre y lleva el mensaje, la hora, el enlace a Google Maps (si se compartió
-  la ubicación) y el teléfono y el correo de la usuaria (como enlaces para contactarle). No se usa `Reply-To`: que las
-  respuestas vayan a otra dirección que el remitente es una señal típica de fraude para los filtros de spam.
-- **Diseño según el Manual de Identidad** (`src/notifications/emailTemplates.ts`): combinación Cálida, franja Coral
-  con ícono y palabra, una sola acción coral, la secundaria en Violeta Voz, «a salvo» en Verde Refugio, Nunito con la
-  fuente del sistema como respaldo y el símbolo de Sora (`assets/sora-simbolo.png`, incrustado como imagen porque
-  Gmail no muestra SVG). Si tienen el PNG del logotipo horizontal original, reemplacen ese archivo.
-- Los contactos creados antes de que el correo fuera obligatorio quedan con `email: null`: no reciben avisos ni
-  cuentan en `contactsNotified` hasta que se les agregue (la app los marca).
-- `enviado` significa que el servidor de correo aceptó el mensaje, no que se leyó.
+**Vincular a un contacto.** Cada contacto tiene un enlace `https://t.me/<bot>?start=<código>` (en
+`telegram.link`). La usuaria se lo comparte desde la app (botón «Compartir enlace»); el contacto lo abre y pulsa
+**Iniciar**. Telegram nos manda `/start <código>`, guardamos su chat y el bot le confirma. Eso es además su
+consentimiento. Un enlace sirve una sola vez. `/salir` en el chat lo desvincula de todas las redes.
+La API nunca devuelve el chat de Telegram, solo `linked`, `linkedAt` y el enlace.
 
-**Invitación al agregar un contacto.** Al crear un contacto o cambiarle el correo se le envía «X te agregó a su
-red de confianza en Sora» (combinación Comunidad del manual: Lavanda, Ciruela y Malva). Así conoce a Sora antes de
-una emergencia, puede sacar el remitente de *Spam* con calma y agregarlo a sus contactos, lo que mejora la entrega
-de las alertas. Aquí la ruta **sí espera** al servidor de correo (máximo 15 s) para devolver `invitedAt`; si falla,
-el contacto se guarda igual y la app ofrece «Enviar invitación». Entre dos envíos al mismo contacto hay que esperar
-5 minutos, para que nadie use Sora para molestar a otra persona.
+**Avisos.** Al enviar una alerta se crea una fila `pendiente` en `alert_deliveries` por cada contacto
+**vinculado** y se responde de inmediato: el botón SOS no espera a Telegram. Después `AlertNotifier` envía los
+mensajes en paralelo y marca cada uno como `enviado` o `fallido`. Cada mensaje saluda al contacto por su
+nombre y lleva el mensaje, la hora, el teléfono de la usuaria (si lo puso en su cuenta), un botón «Ver su
+ubicación en el mapa» y la ubicación como pin de Telegram. «Estoy a salvo» manda un segundo mensaje (una vez).
+Si Telegram dice que el contacto bloqueó al bot, ese aviso falla, el contacto se desvincula y recibe un enlace
+nuevo. Textos en `src/notifications/telegramMessages.ts`.
 
-**Configurar Gmail.** En la cuenta de Gmail del equipo: activar la verificación en 2 pasos → *Contraseñas de
-aplicaciones* → crear una para «Sora». Poner en `.env` `SMTP_USER=cuenta@gmail.com` y `SMTP_PASS=` con esa
-contraseña (los espacios dan igual) y reiniciar el servidor. `GET /health` debe responder `"channels":["email"]`.
-Gmail permite unos 500 correos al día.
+**Recibir mensajes del bot.** Con URL pública (`PUBLIC_URL`, o `RENDER_EXTERNAL_URL` que Render pone solo) el
+servidor registra un **webhook** en `/telegram/webhook`, protegido con un secreto derivado del token. Sin URL
+pública (desarrollo) usa **long polling**. Usen **un bot distinto para desarrollo**: el polling borra el webhook
+del bot de producción.
 
-**Para que no caigan en *Spam*.** El correo ya evita lo que penalizan los filtros (sin `Reply-To` distinto, sin
-recursos externos, asunto descriptivo y versión de texto plano). Lo que más ayuda es la reputación: que cada
-contacto marque el primer correo como «No es spam» y agregue la cuenta del equipo a sus contactos. Para
-producción, enviar desde un dominio propio con SPF, DKIM y DMARC (por ejemplo, con Brevo, Resend o Amazon SES).
-
-**Desarrollar sin enviar nada.** Con `NOTIFICATIONS_DRY_RUN=true` no se envía ningún correo: cada uno se guarda como
-`.html` en `.correos/` (ignorada por git) para abrirlo en el navegador. Las pruebas usan un remitente falso.
+**Desarrollar sin enviar nada.** Con `NOTIFICATIONS_DRY_RUN=true` los mensajes van al log y los enlaces usan
+`TELEGRAM_BOT_USERNAME`. Las pruebas usan una API de Telegram falsa.
 
 **WhatsApp («en proceso»).** El envío por Twilio sigue en el código (`src/notifications/whatsapp.ts`) pero está
 desactivado. Se activa con `WHATSAPP_ENABLED=true` y las variables de Twilio; usa el teléfono del contacto.
+
+## Despliegue en Render (plan gratis, demo)
+
+El repo trae [`render.yaml`](./render.yaml): en Render, **New → Blueprint** y elegir este repo. Pide dos valores:
+`TELEGRAM_BOT_TOKEN` (el bot de producción) y `CORS_ORIGINS` (el dominio de Vercel; se puede usar `*` para las
+vistas previas, p. ej. `https://sora-front.vercel.app,https://sora-front-*.vercel.app`).
+
+Limitaciones del plan gratis, aceptadas para la demo:
+- **La base se borra en cada reinicio o publicación** (no hay disco persistente). Con `SEED_DEMO_IF_EMPTY=true`
+  vuelven las cuentas de demostración, pero las cuentas nuevas y los vínculos de Telegram se pierden.
+- **Se duerme tras ~15 min sin peticiones** y tarda ~1 min en despertar (y al despertar es un reinicio, o sea,
+  base nueva). Para evitarlo, un monitor gratuito (p. ej. UptimeRobot) que pida `/health` cada 10 minutos.
+
+Para algo real: plan con disco persistente o una base externa.
 
 ### Cómo funciona la sesión
 
@@ -151,7 +154,7 @@ de un offset, no repite ni salta elementos si llega una alerta nueva mientras se
 
 ```
 src/
-  server.ts        Arranque: abre la base, aplica migraciones y escucha el puerto
+  server.ts        Arranque: base, migraciones, siembra de demo (si aplica), puerto y bot de Telegram
   app.ts           buildApp(): CORS, manejo de errores, rutas públicas y protegidas (sin abrir puerto)
   config.ts        Variables de entorno y límites de negocio (iguales a LIMITS del front)
   routes/          Un plugin de Fastify por recurso: auth (y requireAuth), contacts, alerts, settings
@@ -162,7 +165,11 @@ src/
     seed.ts        Datos de demostración (los mismos del mock del front)
     defaults.ts    Ajustes iniciales
   lib/             Errores HTTP, ids, hash de contraseñas y sesiones
+  notifications/   Avisos: bot y mensajes de Telegram (telegram*.ts), despachador (alertNotifier.ts),
+                   WhatsApp por Twilio («en proceso»)
 drizzle/           Migraciones SQL generadas (se suben al repositorio)
+assets/            Símbolo de Sora (PNG) para la foto del bot en @BotFather
+render.yaml        Blueprint de Render
 test/              Pruebas con node:test y app.inject
 ```
 
@@ -190,9 +197,9 @@ cumplir lo que el front espera. Más adelante conviene moverlos a un paquete com
 
 - ~~Fase 2: usuarias y autenticación.~~ Hecha. Pendiente para más adelante: recuperar contraseña por correo,
   cambiar contraseña y cerrar sesión en todos los dispositivos.
-- **Fase 3: envío real de alertas.** Hecho: correo (Gmail), «Estoy a salvo» y estado por contacto. WhatsApp por
+- **Fase 3: envío real de alertas.** Hecho: Telegram, «Estoy a salvo» y estado por contacto. WhatsApp por
   Twilio está implementado pero en pausa («en proceso»).
   Pendiente: WhatsApp/SMS, reintentos y clave de idempotencia
   en `POST /alerts` (una alerta enviada sin conexión se reintenta sola y podría duplicarse).
 - **Fase 4: extras.** Enlace de seguimiento de ubicación, consentimiento del contacto (campo `available`),
-  retención y cifrado de datos sensibles, y despliegue con Postgres.
+  retención y cifrado de datos sensibles, y una base persistente en producción.

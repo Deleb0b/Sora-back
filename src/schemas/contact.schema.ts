@@ -5,8 +5,9 @@ import { z } from 'zod';
  * Son la única fuente de verdad: los usan los formularios (zodResolver),
  * la capa de servicios (validar respuestas), la API simulada y Sora-back (copia).
  *
- * Las alertas se envían por CORREO: es obligatorio. El teléfono es opcional; sus funciones
- * (llamar, mensajes, WhatsApp/SMS) están «En proceso».
+ * Las alertas se envían por TELEGRAM: cada contacto abre un enlace al bot de Sora y pulsa
+ * «Iniciar» para vincularse. El teléfono es opcional; sus funciones (llamar, mensajes,
+ * WhatsApp/SMS) están «En proceso».
  *
  * Este archivo no importa otros esquemas a propósito: se copia tal cual a Sora-back, donde los
  * imports relativos necesitan otra extensión.
@@ -38,15 +39,6 @@ export const contactPhoneSchema = z
   .pipe(z.union([z.literal(''), z.string().regex(PHONE_DIGITS, 'El teléfono debe tener 10 dígitos.')]))
   .transform((v) => (v === '' ? null : v));
 
-/** Correo del contacto: a donde llegan las alertas. Se guarda en minúsculas. */
-export const contactEmailSchema = z
-  .string()
-  .trim()
-  .min(1, 'Escribe el correo de tu contacto: ahí le llegarán tus alertas.')
-  .max(254, 'El correo es demasiado largo.')
-  .toLowerCase()
-  .pipe(z.email('Escribe un correo válido, por ejemplo nombre@correo.com.'));
-
 /** Datos que captura la usuaria al crear o editar un contacto. */
 export const contactInputSchema = z.object({
   name: z
@@ -54,29 +46,32 @@ export const contactInputSchema = z.object({
     .trim()
     .min(2, 'El nombre debe tener al menos 2 letras.')
     .max(40, 'El nombre no puede pasar de 40 caracteres.'),
-  email: contactEmailSchema,
   phone: contactPhoneSchema,
   relation: z.enum(RELATIONS, { error: 'Elige la relación con este contacto.' }),
 });
 
 /**
- * Contacto tal como lo devuelve el servidor. `email` puede ser null en contactos creados antes
- * de que el correo fuera obligatorio: no reciben alertas hasta que se les agregue.
+ * Vinculación con Telegram:
+ * - `linked`: el contacto ya pulsó «Iniciar» en el bot y recibe las alertas.
+ * - `link`: enlace para que se vincule (t.me/<bot>?start=…). null si ya está vinculado o si el
+ *   servidor no tiene Telegram configurado.
  */
+export const telegramStatusSchema = z.object({
+  linked: z.boolean(),
+  linkedAt: z.iso.datetime().nullable(),
+  link: z.url().nullable(),
+});
+
+/** Contacto tal como lo devuelve el servidor. */
 export const contactSchema = z.object({
   id: z.string(),
   name: z.string(),
-  email: z.string().nullable(),
   phone: z.string().nullable(),
   relation: z.enum(RELATIONS),
   isPrimary: z.boolean(),
   available: z.boolean(),
   createdAt: z.iso.datetime(),
-  /**
-   * Cuándo le llegó el correo de bienvenida («X te agregó a su red»). null = todavía no.
-   * Opcional para datos guardados antes de que existiera (API simulada).
-   */
-  invitedAt: z.iso.datetime().nullable().optional(),
+  telegram: telegramStatusSchema,
 });
 
 export const contactListSchema = z.array(contactSchema);
@@ -91,4 +86,5 @@ export type ContactFormValues = z.input<typeof contactInputSchema>;
 export type ContactInput = z.output<typeof contactInputSchema>;
 export type Contact = z.infer<typeof contactSchema>;
 export type ContactPatch = z.infer<typeof contactPatchSchema>;
+export type TelegramStatus = z.infer<typeof telegramStatusSchema>;
 export type Relation = (typeof RELATIONS)[number];

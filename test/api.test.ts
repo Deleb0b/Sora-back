@@ -8,8 +8,7 @@ import { alertPageSchema, alertSchema } from '../src/schemas/alert.schema.js';
 import { authResponseSchema, updateAccountInputSchema } from '../src/schemas/auth.schema.js';
 import { contactInputSchema, contactListSchema, contactSchema } from '../src/schemas/contact.schema.js';
 import { settingsSchema } from '../src/schemas/settings.schema.js';
-import { sql } from 'drizzle-orm';
-import { EmailError, type EmailMessage, type EmailSender } from '../src/notifications/email.js';
+import { TelegramError, type TelegramApi } from '../src/notifications/telegram.js';
 
 /**
  * Pruebas de la API contra una base SQLite en memoria con los datos de demostración.
@@ -21,21 +20,46 @@ let db: Db;
 let app: FastifyInstance;
 let token: string;
 
-/** Correo falso: guarda los mensajes y puede fallar para direcciones concretas. Nunca envía nada. */
-function fakeEmail() {
-  const sent: EmailMessage[] = [];
-  const failFor = new Set<string>();
-  const sender: EmailSender = {
-    async send(message) {
-      if (failFor.has(message.to)) throw new EmailError('Buzón inexistente.', 'EENVELOPE');
-      sent.push(message);
-      return { id: `<${sent.length}@test>` };
+/** Telegram falso: guarda las llamadas a la Bot API. Nunca habla con Telegram de verdad. */
+function fakeTelegram() {
+  const calls: { method: string; params: Record<string, unknown> }[] = [];
+  const blocked = new Set<string>();
+  const api: TelegramApi = {
+    async call<T>(method: string, params: Record<string, unknown> = {}): Promise<T> {
+      calls.push({ method, params });
+      if (method === 'getMe') return { username: 'SoraPruebaBot' } as T;
+      if ((method === 'sendMessage' || method === 'sendLocation') && blocked.has(String(params.chat_id))) {
+        throw new TelegramError('Forbidden: bot was blocked by the user', 403);
+      }
+      if (method === 'sendMessage') return { message_id: calls.length } as T;
+      return true as T;
     },
   };
-  return { sender, sent, failFor };
+  /** Mensajes enviados (sendMessage) a un chat, o a todos. */
+  const messages = (chatId?: string) =>
+    calls.filter((c) => c.method === 'sendMessage' && (chatId === undefined || String(c.params.chat_id) === chatId));
+  return { api, calls, blocked, messages };
 }
 
-let mail: ReturnType<typeof fakeEmail>;
+let tg: ReturnType<typeof fakeTelegram>;
+const WEBHOOK_SECRET = 'secreto-de-prueba';
+
+/** Simula que Telegram nos manda un mensaje privado de `chatId`. */
+const telegramUpdate = (chatId: string, text: string, secret = WEBHOOK_SECRET) =>
+  app.inject({
+    method: 'POST',
+    url: '/telegram/webhook',
+    headers: { 'x-telegram-bot-api-secret-token': secret },
+    payload: { update_id: Date.now(), message: { chat: { id: Number(chatId), type: 'private' }, text } },
+  });
+
+/** Vincula un contacto de demo como lo haría la persona: abre el enlace y pulsa «Iniciar». */
+async function linkContact(contactId: string, chatId: string, sessionToken = token) {
+  const list = contactListSchema.parse((await callAs(sessionToken, 'GET', '/contacts')).json());
+  const link = list.find((c) => c.id === contactId)!.telegram.link!;
+  const res = await telegramUpdate(chatId, `/start ${new URL(link).searchParams.get('start')}`);
+  assert.equal(res.statusCode, 200);
+}
 
 type Method = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
 
@@ -59,9 +83,9 @@ beforeEach(async () => {
   db = createDb(':memory:');
   runMigrations(db);
   await seed(db);
-  mail = fakeEmail();
+  tg = fakeTelegram();
   // WhatsApp desactivado («en proceso»), como en el servidor por defecto.
-  app = await buildApp({ db, email: mail.sender, whatsapp: null });
+  app = await buildApp({ db, telegram: tg.api, whatsapp: null, telegramWebhookSecret: WEBHOOK_SECRET });
   token = await login(DEMO_USERS.demo.email);
 });
 
@@ -190,90 +214,149 @@ describe('editar la cuenta', () => {
   });
 });
 
-describe('avisos por correo', () => {
+describe('vincular contactos con Telegram', () => {
+  it('cada contacto tiene un enlace t.me al bot y empieza sin vincular', async () => {
+    const list = contactListSchema.parse((await call('GET', '/contacts')).json());
+    for (const c of list) {
+      assert.equal(c.telegram.linked, false);
+      assert.match(c.telegram.link!, /^https:\/\/t\.me\/SoraPruebaBot\?start=[A-Za-z0-9_-]{22}$/);
+    }
+    const created = await call('POST', '/contacts', { name: 'Luz', phone: '', relation: 'amistad' });
+    assert.match(created.json().telegram.link, /^https:\/\/t\.me\/SoraPruebaBot\?start=/);
+  });
+
+  it('al pulsar «Iniciar» con el enlace queda vinculado y el bot le confirma', async () => {
+    await linkContact('c-1', '1001');
+    const mama = contactListSchema.parse((await call('GET', '/contacts')).json()).find((c) => c.id === 'c-1')!;
+    assert.equal(mama.telegram.linked, true);
+    assert.equal(mama.telegram.link, null);
+    assert.ok(mama.telegram.linkedAt);
+    const [reply] = tg.messages('1001');
+    assert.match(String(reply!.params.text), /Listo, Mamá/);
+    assert.match(String(reply!.params.text), /Demo Sora/);
+  });
+
+  it('un enlace sirve una sola vez', async () => {
+    const link = contactListSchema.parse((await call('GET', '/contacts')).json())[0]!.telegram.link!;
+    const start = `/start ${new URL(link).searchParams.get('start')}`;
+    await telegramUpdate('1001', start);
+    await telegramUpdate('2002', start);
+    assert.match(String(tg.messages('2002')[0]!.params.text), /ya no es válido/);
+  });
+
+  it('el webhook rechaza peticiones sin el secreto correcto', async () => {
+    assert.equal((await telegramUpdate('1001', '/start x', 'otro-secreto')).statusCode, 401);
+    const noHeader = await app.inject({ method: 'POST', url: '/telegram/webhook', payload: {} });
+    assert.equal(noHeader.statusCode, 401);
+  });
+
+  it('/salir desvincula ese chat y el contacto recibe un enlace nuevo', async () => {
+    await linkContact('c-1', '1001');
+    await telegramUpdate('1001', '/salir');
+    const mama = contactListSchema.parse((await call('GET', '/contacts')).json()).find((c) => c.id === 'c-1')!;
+    assert.equal(mama.telegram.linked, false);
+    assert.ok(mama.telegram.link);
+    assert.match(String(tg.messages('1001').at(-1)!.params.text), /ya no recibirás avisos/);
+  });
+
+  it('se puede pedir un enlace nuevo (el anterior deja de servir) y desvincular desde la app', async () => {
+    const before = contactListSchema.parse((await call('GET', '/contacts')).json())[1]!;
+    const renewed = await call('POST', `/contacts/${before.id}/telegram/link`);
+    assert.equal(renewed.statusCode, 200);
+    assert.notEqual(renewed.json().telegram.link, before.telegram.link);
+    await telegramUpdate('3003', `/start ${new URL(before.telegram.link!).searchParams.get('start')}`);
+    assert.match(String(tg.messages('3003')[0]!.params.text), /ya no es válido/);
+
+    await linkContact(before.id, '3003');
+    assert.equal((await call('POST', `/contacts/${before.id}/telegram/link`)).statusCode, 409);
+    const unlinked = await call('DELETE', `/contacts/${before.id}/telegram`);
+    assert.equal(unlinked.json().telegram.linked, false);
+    assert.ok(unlinked.json().telegram.link);
+  });
+
+  it('la API nunca expone el chat de Telegram', async () => {
+    await linkContact('c-1', '1001');
+    assert.doesNotMatch((await call('GET', '/contacts')).body, /1001|telegramChatId|telegramLinkToken/);
+  });
+});
+
+describe('avisos por Telegram', () => {
   const sendAlert = (location: { lat: number; lng: number } | null = { lat: 19.7, lng: -101.18 }) =>
     call('POST', '/alerts', { message: 'Me siguen, ayuda <b>ya</b>', location });
   const latest = async () => alertPageSchema.parse((await call('GET', '/alerts?limit=1')).json()).items[0]!;
 
-  it('responde sin esperar al correo y después avisa a cada contacto con correo', async () => {
+  beforeEach(async () => {
+    await linkContact('c-1', '1001');
+    await linkContact('c-2', '2002');
+    tg.calls.length = 0;
+  });
+
+  it('responde sin esperar a Telegram y después avisa a cada contacto vinculado', async () => {
     const res = await sendAlert();
     assert.equal(res.statusCode, 201);
     const alert = alertSchema.parse(res.json());
-    assert.deepEqual(alert.notifications, { enviados: 0, fallidos: 0, pendientes: 3 });
-    assert.equal(alert.contactsNotified, 3);
+    assert.deepEqual(alert.notifications, { enviados: 0, fallidos: 0, pendientes: 2 });
+    assert.equal(alert.contactsNotified, 2);
 
     await app.alertNotifier.drain();
-    assert.deepEqual(mail.sent.map((m) => m.to).sort(), ['ana@example.com', 'fer@example.com', 'mama@example.com']);
-    const toMama = mail.sent.find((m) => m.to === 'mama@example.com')!;
-    assert.equal(toMama.subject, 'Demo Sora activó una alerta en Sora');
-    // Sin Reply-To (señal de phishing): el correo de la usuaria va en el cuerpo.
-    assert.equal(toMama.replyTo, undefined);
-    assert.match(toMama.html, /href="mailto:demo@sora.app"/);
-    assert.match(toMama.text, /Su correo: demo@sora.app/);
-    assert.doesNotMatch(toMama.html, /fonts.googleapis/);
-    assert.match(toMama.html, /Hola, Mamá:/);
-    assert.match(toMama.html, /google\.com\/maps\?q=19\.7,-101\.18/);
-    assert.match(toMama.text, /Me siguen, ayuda <b>ya<\/b>/);
-    assert.ok(toMama.attachments?.some((a) => a.cid === 'sora-simbolo'));
-    assert.deepEqual((await latest()).notifications, { enviados: 3, fallidos: 0, pendientes: 0 });
+    assert.deepEqual(tg.messages().map((m) => m.params.chat_id).sort(), ['1001', '2002']);
+    const toMama = tg.messages('1001')[0]!.params;
+    assert.equal(toMama.parse_mode, 'HTML');
+    assert.match(String(toMama.text), /ALERTA DE SORA/);
+    assert.match(String(toMama.text), /Hola, Mamá:/);
+    assert.match(JSON.stringify(toMama.reply_markup), /google\.com\/maps\?q=19\.7,-101\.18/);
+    const pins = tg.calls.filter((c) => c.method === 'sendLocation');
+    assert.equal(pins.length, 2);
+    assert.equal(pins[0]!.params.latitude, 19.7);
+    assert.deepEqual((await latest()).notifications, { enviados: 2, fallidos: 0, pendientes: 0 });
   });
 
-  it('escapa el contenido de la usuaria en el HTML', async () => {
+  it('escapa el contenido de la usuaria (HTML de Telegram)', async () => {
     await call('PATCH', '/auth/me', { name: 'Ana <script>', email: DEMO_USERS.demo.email });
     await sendAlert();
     await app.alertNotifier.drain();
-    const { html } = mail.sent[0]!;
-    assert.doesNotMatch(html, /<script>|<b>ya<\/b>/);
-    assert.match(html, /Ana &lt;script&gt;/);
-    assert.match(html, /&lt;b&gt;ya&lt;\/b&gt;/);
+    const text = String(tg.messages('1001')[0]!.params.text);
+    assert.doesNotMatch(text, /<script>|<b>ya<\/b>/);
+    assert.match(text, /Ana &lt;script&gt;/);
   });
 
-  it('los contactos sin correo no reciben avisos ni cuentan como avisados', async () => {
-    const other = await login(DEMO_USERS.prueba.email);
-    db.run(sql`insert into contacts (id, user_id, name, email, phone, relation, is_primary, available, created_at)
-      values ('c-viejo', ${DEMO_USERS.prueba.id}, 'Sin correo', null, '4430001111', 'otro', 1, 1, '2026-01-01T00:00:00.000Z')`);
-    const res = await callAs(other, 'POST', '/alerts', { message: 'Ayuda', location: null });
-    assert.equal(res.json().contactsNotified, 0);
-    assert.equal(res.json().notifications, null);
-    await app.alertNotifier.drain();
-    assert.equal(mail.sent.length, 0);
-  });
-
-  it('un correo que falla no impide avisar a los demás', async () => {
-    mail.failFor.add('fer@example.com');
-    await sendAlert();
-    await app.alertNotifier.drain();
-    assert.equal(mail.sent.length, 2);
-    assert.deepEqual((await latest()).notifications, { enviados: 2, fallidos: 1, pendientes: 0 });
-  });
-
-  it('sin ubicación, la acción principal es llamar si la usuaria puso su teléfono', async () => {
+  it('sin ubicación no hay botón de mapa ni pin; incluye el teléfono si lo tiene', async () => {
     await call('PATCH', '/auth/me', { name: 'Demo Sora', email: DEMO_USERS.demo.email, phone: '443 222 3333' });
     await sendAlert(null);
     await app.alertNotifier.drain();
-    const { html, text } = mail.sent[0]!;
-    assert.doesNotMatch(html, /Ver su ubicación/);
-    assert.match(html, /href="tel:\+524432223333"/);
-    assert.match(text, /Ubicación: no la compartió/);
-    assert.match(text, /Su teléfono: \+52 443 222 3333/);
+    const msg = tg.messages('1001')[0]!.params;
+    assert.equal(msg.reply_markup, undefined);
+    assert.equal(tg.calls.filter((c) => c.method === 'sendLocation').length, 0);
+    assert.match(String(msg.text), /No compartió su ubicación/);
+    assert.match(String(msg.text), /\+52 443 222 3333/);
+  });
+
+  it('si un contacto bloqueó al bot, falla solo ese aviso y el contacto queda sin vincular', async () => {
+    tg.blocked.add('2002');
+    await sendAlert();
+    await app.alertNotifier.drain();
+    assert.deepEqual((await latest()).notifications, { enviados: 1, fallidos: 1, pendientes: 0 });
+    const fer = contactListSchema.parse((await call('GET', '/contacts')).json()).find((c) => c.id === 'c-2')!;
+    assert.equal(fer.telegram.linked, false);
+    assert.ok(fer.telegram.link, 'debe tener un enlace nuevo para volver a vincularse');
   });
 
   it('«Estoy a salvo» resuelve la alerta y avisa a la red una sola vez', async () => {
     const { id } = alertSchema.parse((await sendAlert()).json());
     await app.alertNotifier.drain();
-    mail.sent.length = 0;
+    tg.calls.length = 0;
 
     const res = await call('POST', `/alerts/${id}/resolve`);
     assert.equal(res.statusCode, 200);
     assert.equal(res.json().status, 'resuelta');
     await app.alertNotifier.drain();
-    assert.equal(mail.sent.length, 3);
-    assert.equal(mail.sent[0]!.subject, 'Demo Sora ya está a salvo');
+    assert.equal(tg.messages().length, 2);
+    assert.match(String(tg.messages('1001')[0]!.params.text), /ya está a salvo/);
 
     // Segunda vez (doble toque o reintento): no reenvía.
     assert.equal((await call('POST', `/alerts/${id}/resolve`)).statusCode, 200);
     await app.alertNotifier.drain();
-    assert.equal(mail.sent.length, 3);
+    assert.equal(tg.messages().length, 2);
   });
 
   it('no se puede resolver la alerta de otra cuenta', async () => {
@@ -281,13 +364,36 @@ describe('avisos por correo', () => {
     const other = await login(DEMO_USERS.prueba.email);
     assert.equal((await callAs(other, 'POST', `/alerts/${id}/resolve`)).statusCode, 404);
   });
+});
+
+describe('sin contactos vinculados o sin Telegram', () => {
+  it('sin contactos vinculados la alerta se registra pero no avisa a nadie', async () => {
+    const res = await call('POST', '/alerts', { message: 'Ayuda', location: null });
+    assert.equal(res.statusCode, 201);
+    assert.equal(res.json().contactsNotified, 0);
+    assert.equal(res.json().notifications, null);
+    await app.alertNotifier.drain();
+    assert.equal(tg.messages().length, 0);
+  });
+
+  it('sin Telegram configurado: sin canales, sin enlaces y la alerta solo se registra', async () => {
+    const plain = await buildApp({ db, telegram: null, whatsapp: null });
+    const auth = { authorization: `Bearer ${token}` };
+    assert.deepEqual((await plain.inject({ url: '/health' })).json().channels, []);
+    const list = contactListSchema.parse((await plain.inject({ url: '/contacts', headers: auth })).json());
+    assert.equal(list[0]!.telegram.link, null);
+    const res = await plain.inject({ method: 'POST', url: '/alerts', headers: auth, payload: { message: 'Ayuda', location: null } });
+    assert.equal(res.json().notifications, null);
+    assert.equal((await plain.inject({ method: 'POST', url: '/telegram/webhook', payload: {} })).statusCode, 401);
+    await plain.close();
+  });
 
   it('WhatsApp está «en proceso»: solo se usa si se activa explícitamente', async () => {
-    assert.deepEqual((await app.inject({ url: '/health' })).json().channels, ['email']);
+    assert.deepEqual((await app.inject({ url: '/health' })).json().channels, ['telegram']);
     const sent: string[] = [];
     const withWhatsApp = await buildApp({
       db,
-      email: null,
+      telegram: null,
       whatsapp: { send: async (to) => (sent.push(to), { id: 'SM1', status: 'queued' }) },
     });
     await withWhatsApp.inject({ method: 'POST', url: '/alerts', headers: { authorization: `Bearer ${token}` }, payload: { message: 'Ayuda', location: null } });
@@ -295,27 +401,13 @@ describe('avisos por correo', () => {
     assert.deepEqual(sent.sort(), ['+524431234567', '+524435550101', '+524439876543']);
     await withWhatsApp.close();
   });
-
-  it('sin canales configurados la alerta solo se registra', async () => {
-    const plain = await buildApp({ db, email: null, whatsapp: null });
-    const res = await plain.inject({
-      method: 'POST',
-      url: '/alerts',
-      headers: { authorization: `Bearer ${token}` },
-      payload: { message: 'Ayuda', location: null },
-    });
-    assert.equal(res.statusCode, 201);
-    assert.equal(res.json().notifications, null);
-    assert.deepEqual((await plain.inject({ url: '/health' })).json().channels, []);
-    await plain.close();
-  });
 });
 
 describe('el servidor acepta lo que envía el formulario', () => {
   // Regresión: el formulario valida con Zod y envía la SALIDA (teléfono vacío → null). El servidor vuelve
   // a validar con el mismo esquema, así que debe aceptar esa salida.
   it('contacto sin teléfono (phone: null)', async () => {
-    const input = contactInputSchema.parse({ name: 'Sin tel', email: 'SinTel@Example.com', phone: '', relation: 'otro' });
+    const input = contactInputSchema.parse({ name: 'Sin tel', phone: '', relation: 'otro' });
     assert.equal(input.phone, null);
     const res = await call('POST', '/contacts', input);
     assert.equal(res.statusCode, 201, res.body);
@@ -323,7 +415,7 @@ describe('el servidor acepta lo que envía el formulario', () => {
   });
 
   it('editar un contacto quitándole el teléfono', async () => {
-    const patch = contactInputSchema.parse({ name: 'Mamá', email: 'mama@example.com', phone: '', relation: 'familia' });
+    const patch = contactInputSchema.parse({ name: 'Mamá', phone: '', relation: 'familia' });
     const res = await call('PATCH', '/contacts/c-1', patch);
     assert.equal(res.statusCode, 200, res.body);
     assert.equal(res.json().phone, null);
@@ -339,83 +431,9 @@ describe('el servidor acepta lo que envía el formulario', () => {
   });
 
   it('un teléfono mal escrito sigue dando el mensaje claro', async () => {
-    const res = await call('POST', '/contacts', { name: 'Mal', email: 'mal@example.com', phone: '12', relation: 'otro' });
+    const res = await call('POST', '/contacts', { name: 'Mal', phone: '12', relation: 'otro' });
     assert.equal(res.statusCode, 400);
     assert.equal(res.json().fieldErrors.phone, 'El teléfono debe tener 10 dígitos.');
-  });
-});
-
-describe('invitación a la red', () => {
-  const nueva = { name: 'Luz', email: 'luz@example.com', phone: '', relation: 'amistad' };
-
-  it('al agregar un contacto le llega la invitación y queda registrada', async () => {
-    const res = await call('POST', '/contacts', nueva);
-    assert.equal(res.statusCode, 201);
-    const contact = contactSchema.parse(res.json());
-    assert.ok(contact.invitedAt, 'invitedAt debería tener fecha');
-
-    assert.equal(mail.sent.length, 1);
-    const invite = mail.sent[0]!;
-    assert.equal(invite.to, 'luz@example.com');
-    assert.equal(invite.subject, 'Demo Sora te agregó a su red de confianza en Sora');
-    assert.match(invite.html, /Hola, Luz:/);
-    assert.match(invite.html, /No es spam/);
-    assert.match(invite.text, /No tienes que instalar nada/);
-    assert.equal(invite.replyTo, undefined);
-  });
-
-  it('si el correo falla, el contacto se guarda igual sin invitedAt', async () => {
-    mail.failFor.add('luz@example.com');
-    const res = await call('POST', '/contacts', nueva);
-    assert.equal(res.statusCode, 201);
-    assert.equal(res.json().invitedAt, null);
-  });
-
-  it('cambiar el correo envía una invitación nueva; editar otra cosa no', async () => {
-    await call('PATCH', '/contacts/c-2', { name: 'Fernanda López', email: 'fer@example.com' });
-    assert.equal(mail.sent.length, 0);
-
-    const res = await call('PATCH', '/contacts/c-2', { email: 'fer.nuevo@example.com' });
-    assert.equal(res.statusCode, 200);
-    assert.ok(res.json().invitedAt);
-    assert.deepEqual(mail.sent.map((m) => m.to), ['fer.nuevo@example.com']);
-  });
-
-  it('se puede reenviar, pero no dos veces en pocos minutos', async () => {
-    const first = await call('POST', '/contacts/c-1/invite');
-    assert.equal(first.statusCode, 200);
-    assert.ok(first.json().invitedAt);
-    const again = await call('POST', '/contacts/c-1/invite');
-    assert.equal(again.statusCode, 429);
-    assert.equal(mail.sent.length, 1);
-  });
-
-  it('borrar y volver a crear el contacto no salta la espera (evita llenarle el correo a alguien)', async () => {
-    const created = await call('POST', '/contacts', nueva);
-    assert.ok(created.json().invitedAt);
-    await call('DELETE', `/contacts/${created.json().id}`);
-    const again = await call('POST', '/contacts', nueva);
-    assert.equal(again.statusCode, 201);
-    assert.equal(again.json().invitedAt, null);
-    assert.equal((await call('POST', `/contacts/${again.json().id}/invite`)).statusCode, 429);
-    assert.equal(mail.sent.length, 1);
-  });
-
-  it('reenviar falla con 502 si el correo no sale, y 404 con contactos ajenos', async () => {
-    mail.failFor.add('mama@example.com');
-    assert.equal((await call('POST', '/contacts/c-1/invite')).statusCode, 502);
-    const other = await login(DEMO_USERS.prueba.email);
-    assert.equal((await callAs(other, 'POST', '/contacts/c-2/invite')).statusCode, 404);
-  });
-
-  it('sin correo configurado no se invita (503 al reenviar) y crear funciona igual', async () => {
-    const plain = await buildApp({ db, email: null, whatsapp: null });
-    const auth = { authorization: `Bearer ${token}` };
-    const created = await plain.inject({ method: 'POST', url: '/contacts', headers: auth, payload: nueva });
-    assert.equal(created.statusCode, 201);
-    assert.equal(created.json().invitedAt, null);
-    assert.equal((await plain.inject({ method: 'POST', url: '/contacts/c-1/invite', headers: auth })).statusCode, 503);
-    await plain.close();
   });
 });
 
@@ -439,9 +457,9 @@ describe('cada usuaria solo ve lo suyo', () => {
     assert.equal(contactListSchema.parse((await call('GET', '/contacts')).json())[0]?.name, 'Mamá');
   });
 
-  it('el mismo correo y teléfono pueden estar en la red de dos usuarias', async () => {
+  it('el mismo teléfono puede estar en la red de dos usuarias', async () => {
     const other = await login(DEMO_USERS.prueba.email);
-    const res = await callAs(other, 'POST', '/contacts', { name: 'Mamá', email: 'mama@example.com', phone: '4431234567', relation: 'familia' });
+    const res = await callAs(other, 'POST', '/contacts', { name: 'Mamá', phone: '4431234567', relation: 'familia' });
     assert.equal(res.statusCode, 201);
     assert.equal(contactSchema.parse(res.json()).isPrimary, true);
   });
@@ -456,55 +474,38 @@ describe('contactos', () => {
     assert.equal(list[0]?.isPrimary, true);
   });
 
-  it('crea un contacto normalizando correo y teléfono', async () => {
-    const res = await call('POST', '/contacts', { name: 'Luz', email: ' Luz@Example.com ', phone: '+52 443 111 2222', relation: 'amistad' });
+  it('crea un contacto normalizando el teléfono', async () => {
+    const res = await call('POST', '/contacts', { name: 'Luz', phone: '+52 443 111 2222', relation: 'amistad' });
     assert.equal(res.statusCode, 201);
     const contact = contactSchema.parse(res.json());
     assert.equal(contact.phone, '4431112222');
-    assert.equal(contact.email, 'luz@example.com');
     assert.equal(contact.isPrimary, false);
   });
 
   it('devuelve 400 con errores por campo', async () => {
-    const res = await call('POST', '/contacts', { name: 'A', email: 'nope', phone: '123', relation: 'x' });
+    const res = await call('POST', '/contacts', { name: 'A', phone: '123', relation: 'x' });
     assert.equal(res.statusCode, 400);
     const body = res.json();
     assert.equal(body.message, 'Revisa los datos marcados.');
-    assert.deepEqual(Object.keys(body.fieldErrors).sort(), ['email', 'name', 'phone', 'relation']);
+    assert.deepEqual(Object.keys(body.fieldErrors).sort(), ['name', 'phone', 'relation']);
   });
 
   it('el teléfono es opcional', async () => {
-    const res = await call('POST', '/contacts', { name: 'Sin tel', email: 'sintel@example.com', phone: '', relation: 'otro' });
+    const res = await call('POST', '/contacts', { name: 'Sin tel', phone: '', relation: 'otro' });
     assert.equal(res.statusCode, 201);
     assert.equal(res.json().phone, null);
   });
 
-  it('el correo es obligatorio', async () => {
-    const res = await call('POST', '/contacts', { name: 'Sin correo', email: '', phone: '', relation: 'otro' });
-    assert.equal(res.statusCode, 400);
-    assert.ok(res.json().fieldErrors.email);
-  });
-
-  it('devuelve 409 si el correo o el teléfono ya están en la red', async () => {
-    const email = await call('POST', '/contacts', { name: 'Otra', email: 'MAMA@example.com', phone: '', relation: 'otro' });
-    assert.equal(email.statusCode, 409);
-    assert.ok(email.json().fieldErrors.email);
-    const phone = await call('POST', '/contacts', { name: 'Otra', email: 'otra@example.com', phone: '4431234567', relation: 'otro' });
+  it('devuelve 409 si el teléfono ya está en la red', async () => {
+    const phone = await call('POST', '/contacts', { name: 'Otra', phone: '4431234567', relation: 'otro' });
     assert.equal(phone.statusCode, 409);
     assert.ok(phone.json().fieldErrors.phone);
   });
 
-  it('se puede agregar el correo a un contacto que no lo tenía', async () => {
-    db.run(sql`update contacts set email = null where id = 'c-3'`);
-    const res = await call('PATCH', '/contacts/c-3', { email: 'ana.nueva@example.com' });
-    assert.equal(res.statusCode, 200);
-    assert.equal(res.json().email, 'ana.nueva@example.com');
-  });
-
   it('devuelve 422 al pasar el límite de contactos', async () => {
-    await call('POST', '/contacts', { name: 'Cuatro', email: 'c4@example.com', phone: '', relation: 'otro' });
-    await call('POST', '/contacts', { name: 'Cinco', email: 'c5@example.com', phone: '', relation: 'otro' });
-    const res = await call('POST', '/contacts', { name: 'Seis', email: 'c6@example.com', phone: '', relation: 'otro' });
+    await call('POST', '/contacts', { name: 'Cuatro', phone: '', relation: 'otro' });
+    await call('POST', '/contacts', { name: 'Cinco', phone: '', relation: 'otro' });
+    const res = await call('POST', '/contacts', { name: 'Seis', phone: '', relation: 'otro' });
     assert.equal(res.statusCode, 422);
   });
 
@@ -561,7 +562,7 @@ describe('alertas', () => {
     assert.equal(res.statusCode, 201);
     const alert = alertSchema.parse(res.json());
     assert.equal(alert.status, 'enviada');
-    assert.equal(alert.contactsNotified, 3);
+    assert.equal(alert.contactsNotified, 0); // ninguno vinculado a Telegram todavía
     const page = alertPageSchema.parse((await call('GET', '/alerts?limit=1')).json());
     assert.equal(page.items[0]?.id, alert.id);
   });
@@ -625,6 +626,17 @@ describe('errores generales', () => {
       prod.inject({ method: 'OPTIONS', url: '/contacts', headers: { origin, 'access-control-request-method': 'POST' } });
     assert.equal((await preflight('https://sora.vercel.app')).headers['access-control-allow-origin'], 'https://sora.vercel.app');
     assert.equal((await preflight('http://localhost:5173')).headers['access-control-allow-origin'], undefined);
+    await prod.close();
+  });
+
+  it('acepta comodines para las vistas previas de Vercel, sin abrirse a otros dominios', async () => {
+    const prod = await buildApp({ db, telegram: null, corsOrigins: ['https://sora-front-*.vercel.app'], corsAllowLocalhost: false });
+    const allowed = async (origin: string) =>
+      (await prod.inject({ method: 'OPTIONS', url: '/contacts', headers: { origin, 'access-control-request-method': 'POST' } }))
+        .headers['access-control-allow-origin'];
+    assert.equal(await allowed('https://sora-front-abc123-deleb0b.vercel.app'), 'https://sora-front-abc123-deleb0b.vercel.app');
+    assert.equal(await allowed('https://evil.com/?x=https://sora-front-a.vercel.app'), undefined);
+    assert.equal(await allowed('https://sora-front-a.vercel.app.evil.com'), undefined);
     await prod.close();
   });
 });

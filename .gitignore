@@ -15,5 +15,3 @@ dist
 .idea
 .DS_Store
 
-# Correos de prueba (NOTIFICATIONS_DRY_RUN)
-.correos/
