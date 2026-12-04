@@ -32,6 +32,8 @@ services:
       # Secretos y datos que se escriben en el panel de Render al crear el servicio:
       - key: TELEGRAM_BOT_TOKEN
         sync: false
+      - key: TELEGRAM_BOT_USERNAME
+        sync: false
       # Dominio del front en Vercel, p. ej. https://sora-front.vercel.app,https://sora-front-*.vercel.app
       - key: CORS_ORIGINS
         sync: false
