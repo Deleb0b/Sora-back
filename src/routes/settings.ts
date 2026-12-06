@@ -13,7 +13,7 @@ import { settingsSchema, type Settings } from '../schemas/settings.schema.js';
  */
 export const settingsRoutes: FastifyPluginCallback<{ db: Db }> = (app, { db }, done) => {
   app.get('/settings', async (req): Promise<Settings> => {
-    const row = db.select().from(settings).where(eq(settings.userId, req.userId)).get();
+    const [row] = await db.select().from(settings).where(eq(settings.userId, req.userId)).limit(1);
     if (!row) return DEFAULT_SETTINGS;
     const { userId: _userId, ...data } = row;
     return data;
@@ -21,10 +21,10 @@ export const settingsRoutes: FastifyPluginCallback<{ db: Db }> = (app, { db }, d
 
   app.put('/settings', async (req): Promise<Settings> => {
     const data = parseInput(settingsSchema, req.body);
-    db.insert(settings)
+    await db
+      .insert(settings)
       .values({ userId: req.userId, ...data })
-      .onConflictDoUpdate({ target: settings.userId, set: data })
-      .run();
+      .onConflictDoUpdate({ target: settings.userId, set: data });
     return data;
   });
 

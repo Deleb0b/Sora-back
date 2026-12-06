@@ -1,1 +1,0 @@
-ALTER TABLE `contacts` ADD `invited_at` text;

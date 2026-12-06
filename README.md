@@ -3,7 +3,7 @@
 API REST de **Sora**. Implementa el mismo contrato que la API simulada del front
 (`Sora-front/src/mocks/server.ts`), así que el front funciona con solo apuntar `VITE_API_URL` aquí.
 
-**Stack:** Node 22+ · TypeScript · Fastify 5 · Zod 4 (los mismos esquemas del front) · Drizzle ORM · SQLite (better-sqlite3).
+**Stack:** Node 22+ · TypeScript · Fastify 5 · Zod 4 (los mismos esquemas del front) · Drizzle ORM · PostgreSQL (Neon, con node-postgres). Pruebas con PGlite.
 
 **Estado:** Fase 3 en curso. Hay cuentas con correo y contraseña, cada usuaria solo ve sus contactos, alertas y
 ajustes, y las alertas y «Estoy a salvo» se envían **por Telegram** a cada contacto vinculado. WhatsApp/SMS: en proceso.
@@ -14,12 +14,27 @@ ajustes, y las alertas y «Estoy a salvo» se envían **por Telegram** a cada co
 
 ```bash
 npm install
-npm run db:setup   # crea sora.db desde cero, aplica migraciones y carga los datos de demostración
-npm run dev        # http://localhost:3000, se reinicia al guardar
+cp .env.example .env   # y pon en DATABASE_URL la cadena de tu rama de desarrollo de Neon (ver abajo)
+npm run db:setup       # borra la base, aplica migraciones y carga los datos de demostración
+npm run dev            # http://localhost:3000, se reinicia al guardar
 ```
 
+### Base de datos (PostgreSQL en Neon)
+
+1. Crea un proyecto gratis en [neon.tech](https://neon.tech). Neon crea la rama `main`: úsala para producción.
+2. Crea otra rama (**Branches → New branch**, p. ej. `dev`) para desarrollo, así `npm run db:setup` nunca
+   toca los datos reales.
+3. En cada rama, **Connect** → copia la cadena *Pooled connection* (termina en `?sslmode=require`) y ponla en
+   `DATABASE_URL`: la de `dev` en tu `.env`, la de `main` en el panel de Render.
+4. Las tablas se crean solas: el servidor aplica las migraciones de `drizzle/` al arrancar.
+
+Las pruebas (`npm test`) no necesitan Neon: usan [PGlite](https://pglite.dev), un PostgreSQL en memoria.
+
+Antes se usaba SQLite en el disco de Render, que se borraba en cada reinicio, así que no hay datos que
+pasar: las cuentas de demostración se cargan con `SEED_DEMO_IF_EMPTY=true` y lo demás empieza de cero.
+
 Cuentas de demostración (`npm run db:seed` se niega a correr con `NODE_ENV=production`; en Render las carga
-`SEED_DEMO_IF_EMPTY=true` cuando la base arranca vacía):
+`SEED_DEMO_IF_EMPTY=true` solo si la base está vacía):
 
 | Correo | Contraseña | Datos |
 |---|---|---|
@@ -39,17 +54,17 @@ Si borras ese archivo, el front vuelve a la API simulada del navegador.
 | Script | Qué hace |
 |---|---|
 | `npm run dev` | Servidor en modo desarrollo (tsx watch) |
-| `npm test` | Pruebas de la API contra SQLite en memoria |
+| `npm test` | Pruebas de la API contra PostgreSQL en memoria (PGlite) |
 | `npm run typecheck` / `npm run lint` | TypeScript y oxlint |
 | `npm run build` y luego `npm start` | Compila a `dist/` y lo ejecuta con Node |
 | `npm run db:seed` | **Borra** los datos y vuelve a cargar los de demostración |
-| `npm run db:reset` | **Borra** las tablas, aplica las migraciones desde cero y carga los datos de demostración |
+| `npm run db:reset` | **Borra** todas las tablas, aplica las migraciones desde cero y carga los datos de demostración |
 | `npm run db:generate` | Genera una migración nueva después de cambiar `src/db/schema.ts` |
 | `npm run db:migrate` | Aplica migraciones (el servidor también las aplica al arrancar) |
 | `npm run db:studio` | Abre Drizzle Studio para ver la base de datos |
 
-Configuración en [`.env.example`](./.env.example). Cópialo como `.env` para cambiar el puerto, el archivo de la
-base de datos o los orígenes permitidos por CORS.
+Configuración en [`.env.example`](./.env.example). Cópialo como `.env` para poner la base de datos, el correo,
+el puerto o los orígenes permitidos por CORS.
 
 ---
 
@@ -63,6 +78,8 @@ base de datos o los orígenes permitidos por CORS.
 | POST | `/auth/register` | `201 { user, token }`; la cuenta empieza vacía con ajustes por defecto | 400, 409 correo en uso, 429 |
 | POST | `/auth/login` | `{ user, token }` | 400, 401 correo o contraseña incorrectos, 429 |
 | POST | `/auth/logout` | `204`, invalida el token enviado | |
+| POST | `/auth/password/forgot` | `204` siempre (exista o no la cuenta). Si existe, manda un correo con el enlace | 400, 429 |
+| POST | `/auth/password/reset` | `{ user, token }`: cambia la contraseña con `{ token, password }`, cierra todas las sesiones y abre una nueva | 400 enlace caducado, usado o inválido (**nunca 401**), 429 |
 | GET | `/auth/me` | `User` de la sesión, con `phone` opcional (requiere token) | 401 |
 | PATCH | `/auth/me` | `User`; cambia nombre y/o correo. Cambiar el correo exige `currentPassword` (requiere token) | 400 (contraseña incorrecta va en `fieldErrors.currentPassword`, **nunca 401**), 409 correo en uso |
 
@@ -119,19 +136,40 @@ del bot de producción.
 **WhatsApp («en proceso»).** El envío por Twilio sigue en el código (`src/notifications/whatsapp.ts`) pero está
 desactivado. Se activa con `WHATSAPP_ENABLED=true` y las variables de Twilio; usa el teléfono del contacto.
 
-## Despliegue en Render (plan gratis, demo)
+### Recuperar la contraseña
 
-El repo trae [`render.yaml`](./render.yaml): en Render, **New → Blueprint** y elegir este repo. Pide dos valores:
-`TELEGRAM_BOT_TOKEN` (el bot de producción) y `CORS_ORIGINS` (el dominio de Vercel; se puede usar `*` para las
-vistas previas, p. ej. `https://sora-front.vercel.app,https://sora-front-*.vercel.app`).
+1. En Entrar, «¿Olvidaste tu contraseña?» → `POST /auth/password/forgot` con el correo. Responde `204` exista o
+   no la cuenta (no revela qué correos están registrados).
+2. Si existe, se guarda el SHA-256 de un token aleatorio en `password_resets` y se manda con
+   [Resend](https://resend.com) un correo con `<APP_URL>/restablecer-contrasena#token=…`. El token va después de
+   `#`, así no llega a los logs de ningún servidor. El correo sale después de responder.
+3. El front lee el token, lo quita de la barra de direcciones y manda `POST /auth/password/reset` con la
+   contraseña nueva. Se cambia, se cierran **todas** las sesiones (si alguien más tenía acceso, lo pierde) y
+   se abre una nueva en ese dispositivo.
 
-Limitaciones del plan gratis, aceptadas para la demo:
-- **La base se borra en cada reinicio o publicación** (no hay disco persistente). Con `SEED_DEMO_IF_EMPTY=true`
-  vuelven las cuentas de demostración, pero las cuentas nuevas y los vínculos de Telegram se pierden.
-- **Se duerme tras ~15 min sin peticiones** y tarda ~1 min en despertar (y al despertar es un reinicio, o sea,
-  base nueva). Para evitarlo, un monitor gratuito (p. ej. UptimeRobot) que pida `/health` cada 10 minutos.
+Reglas: el enlace caduca a los 30 minutos, sirve una vez, pedir otro invalida el anterior, como mucho un
+correo por minuto por cuenta, y el límite de 10 intentos por IP cada 15 minutos también aplica aquí.
+Textos del correo en `src/notifications/emailMessages.ts`.
 
-Para algo real: plan con disco persistente o una base externa.
+Sin `RESEND_API_KEY`, en desarrollo el correo completo (con el enlace) se escribe en el log, para probar el
+flujo sin enviar nada. `onboarding@resend.dev` solo entrega al correo dueño de la cuenta de Resend: para
+usuarias reales hay que verificar un dominio en Resend y ponerlo en `EMAIL_FROM`.
+
+## Despliegue en Render (plan gratis)
+
+El repo trae [`render.yaml`](./render.yaml): en Render, **New → Blueprint** y elegir este repo. Pide estos valores:
+`DATABASE_URL` (la cadena de la rama de producción de Neon), `TELEGRAM_BOT_TOKEN` (el bot de producción),
+`CORS_ORIGINS` (el dominio de Vercel; se puede usar `*` para las vistas previas, p. ej.
+`https://sora-front.vercel.app,https://sora-front-*.vercel.app`), `APP_URL` (el dominio del front, para los
+enlaces de los correos), `RESEND_API_KEY` y `EMAIL_FROM`.
+
+Si el servicio ya existía, agrega esas variables a mano en **Environment** (un Blueprint ya creado no las pide).
+
+Limitaciones del plan gratis:
+- **Se duerme tras ~15 min sin peticiones** y tarda ~1 min en despertar. Los datos ya no se pierden (viven en
+  Neon), pero si quieren evitar la espera, un monitor gratuito (p. ej. UptimeRobot) que pida `/health` cada 10
+  minutos.
+- Neon también suspende la base tras unos minutos sin uso; la primera consulta después tarda ~1 s más.
 
 ### Cómo funciona la sesión
 
@@ -160,17 +198,17 @@ src/
   routes/          Un plugin de Fastify por recurso: auth (y requireAuth), contacts, alerts, settings
   schemas/         Esquemas Zod copiados de Sora-front/src/schemas (ver abajo)
   db/
-    schema.ts      Tablas de Drizzle
-    client.ts      Conexión a SQLite y migraciones
+    schema.ts      Tablas de Drizzle (PostgreSQL)
+    client.ts      Conexión a PostgreSQL (pool de node-postgres) y migraciones
     seed.ts        Datos de demostración (los mismos del mock del front)
     defaults.ts    Ajustes iniciales
-  lib/             Errores HTTP, ids, hash de contraseñas y sesiones
+  lib/             Errores HTTP, ids, hash de contraseñas, sesiones y enlaces para restablecer la contraseña
   notifications/   Avisos: bot y mensajes de Telegram (telegram*.ts), despachador (alertNotifier.ts),
-                   WhatsApp por Twilio («en proceso»)
+                   WhatsApp por Twilio («en proceso») y correo con Resend (email*.ts)
 drizzle/           Migraciones SQL generadas (se suben al repositorio)
 assets/            Símbolo de Sora (PNG) para la foto del bot en @BotFather
 render.yaml        Blueprint de Render
-test/              Pruebas con node:test y app.inject
+test/              Pruebas con node:test y app.inject contra PGlite (test/db.ts)
 ```
 
 ### Esquemas compartidos
@@ -195,11 +233,11 @@ cumplir lo que el front espera. Más adelante conviene moverlos a un paquete com
 
 ## Siguientes fases
 
-- ~~Fase 2: usuarias y autenticación.~~ Hecha. Pendiente para más adelante: recuperar contraseña por correo,
-  cambiar contraseña y cerrar sesión en todos los dispositivos.
+- ~~Fase 2: usuarias y autenticación.~~ Hecha, con recuperar contraseña por correo. Pendiente: cambiar la
+  contraseña desde Ajustes, cerrar sesión en todos los dispositivos y avisar por correo cuando la contraseña cambia.
 - **Fase 3: envío real de alertas.** Hecho: Telegram, «Estoy a salvo» y estado por contacto. WhatsApp por
   Twilio está implementado pero en pausa («en proceso»).
   Pendiente: WhatsApp/SMS, reintentos y clave de idempotencia
   en `POST /alerts` (una alerta enviada sin conexión se reintenta sola y podría duplicarse).
 - **Fase 4: extras.** Enlace de seguimiento de ubicación, consentimiento del contacto (campo `available`),
-  retención y cifrado de datos sensibles, y una base persistente en producción.
+  retención y cifrado de datos sensibles. ~~Base persistente en producción~~: hecho (PostgreSQL en Neon).

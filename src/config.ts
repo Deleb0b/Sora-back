@@ -14,8 +14,8 @@ const isProduction = process.env.NODE_ENV === 'production';
 export const config = {
   port: toNumber(process.env.PORT, 3000),
   host: process.env.HOST ?? '0.0.0.0',
-  /** Ruta del archivo SQLite. `:memory:` para una base temporal (pruebas). */
-  databaseUrl: process.env.DATABASE_URL ?? 'sora.db',
+  /** Cadena de conexión de PostgreSQL (Neon). Obligatoria para el servidor; las pruebas usan PGlite en memoria. */
+  databaseUrl: process.env.DATABASE_URL?.trim() ?? '',
   /**
    * Orígenes que pueden llamar a la API, además de localhost en desarrollo. Se puede usar * para las
    * vistas previas de Vercel, p. ej. `https://sora-front.vercel.app,https://sora-front-*.vercel.app`.
@@ -44,7 +44,23 @@ export const config = {
    * el plan gratis de Render, donde la base se borra en cada reinicio.
    */
   seedDemoIfEmpty: process.env.SEED_DEMO_IF_EMPTY === 'true',
+  /**
+   * Correo (recuperar contraseña) con Resend. Sin RESEND_API_KEY: en desarrollo el correo va al log; en
+   * producción no se envía nada (y se avisa en el log).
+   */
+  email: readEmail(),
+  /** URL pública del front: los enlaces de los correos apuntan aquí (p. ej. https://sora-front.vercel.app). */
+  appUrl: (process.env.APP_URL?.trim() || 'http://localhost:5173').replace(/\/$/, ''),
+  isProduction,
 } as const;
+
+function readEmail() {
+  const resendApiKey = process.env.RESEND_API_KEY?.trim() || null;
+  // onboarding@resend.dev solo entrega al correo de la cuenta de Resend: para usuarias reales hay que
+  // verificar un dominio en Resend y poner aquí una dirección de ese dominio.
+  const from = process.env.EMAIL_FROM?.trim() || 'Sora <onboarding@resend.dev>';
+  return { resendApiKey, from };
+}
 
 function readTelegram() {
   const token = process.env.TELEGRAM_BOT_TOKEN?.trim();

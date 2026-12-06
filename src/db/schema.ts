@@ -1,15 +1,16 @@
-import { index, integer, real, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core';
+import { boolean, doublePrecision, index, integer, pgTable, text, uniqueIndex } from 'drizzle-orm/pg-core';
 import { ALERT_STATUSES } from '../schemas/alert.schema.js';
 import { RELATIONS } from '../schemas/contact.schema.js';
 import { HOLD_DURATIONS } from '../schemas/settings.schema.js';
 
 /**
- * Tablas de la base de datos (Drizzle + SQLite).
+ * Tablas de la base de datos (Drizzle + PostgreSQL).
  * Cada dato pertenece a una usuaria (`userId`); al borrar la cuenta se borra todo en cascada.
- * Las fechas se guardan como texto ISO 8601 (igual que las devuelve la API).
+ * Las fechas se guardan como texto ISO 8601 (igual que las devuelve la API): así el cursor del historial
+ * compara texto con texto y no hay conversiones de zona horaria.
  */
 
-export const users = sqliteTable(
+export const users = pgTable(
   'users',
   {
     id: text('id').primaryKey(),
@@ -29,7 +30,7 @@ export const users = sqliteTable(
  * Sesiones abiertas. El id es el SHA-256 del token: si alguien lee la base,
  * no obtiene tokens que pueda usar.
  */
-export const sessions = sqliteTable(
+export const sessions = pgTable(
   'sessions',
   {
     id: text('id').primaryKey(),
@@ -42,7 +43,7 @@ export const sessions = sqliteTable(
   (t) => [index('sessions_user_idx').on(t.userId)],
 );
 
-export const contacts = sqliteTable(
+export const contacts = pgTable(
   'contacts',
   {
     id: text('id').primaryKey(),
@@ -53,8 +54,8 @@ export const contacts = sqliteTable(
     /** Opcional: sus funciones (llamadas, WhatsApp/SMS) están en proceso. */
     phone: text('phone'),
     relation: text('relation', { enum: RELATIONS }).notNull(),
-    isPrimary: integer('is_primary', { mode: 'boolean' }).notNull().default(false),
-    available: integer('available', { mode: 'boolean' }).notNull().default(true),
+    isPrimary: boolean('is_primary').notNull().default(false),
+    available: boolean('available').notNull().default(true),
     createdAt: text('created_at').notNull(),
     /**
      * Telegram: el contacto abre t.me/<bot>?start=<telegramLinkToken> y pulsa «Iniciar»; el bot guarda
@@ -65,7 +66,7 @@ export const contacts = sqliteTable(
     telegramLinkedAt: text('telegram_linked_at'),
   },
   // El teléfono no se repite dentro de la red de una usuaria (sí entre usuarias distintas).
-  // SQLite permite varios NULL en un índice único, así que los contactos sin teléfono no chocan.
+  // PostgreSQL permite varios NULL en un índice único, así que los contactos sin teléfono no chocan.
   (t) => [
     uniqueIndex('contacts_user_phone_unique').on(t.userId, t.phone),
     uniqueIndex('contacts_telegram_link_token_unique').on(t.telegramLinkToken),
@@ -73,7 +74,7 @@ export const contacts = sqliteTable(
   ],
 );
 
-export const alerts = sqliteTable(
+export const alerts = pgTable(
   'alerts',
   {
     id: text('id').primaryKey(),
@@ -83,8 +84,8 @@ export const alerts = sqliteTable(
     createdAt: text('created_at').notNull(),
     status: text('status', { enum: ALERT_STATUSES }).notNull(),
     message: text('message').notNull(),
-    lat: real('lat'),
-    lng: real('lng'),
+    lat: doublePrecision('lat'),
+    lng: doublePrecision('lng'),
     contactsNotified: integer('contacts_notified').notNull(),
   },
   (t) => [index('alerts_user_created_idx').on(t.userId, t.createdAt, t.id)],
@@ -100,7 +101,7 @@ export const DELIVERY_STATUSES = ['pendiente', 'enviado', 'fallido'] as const;
  * «Estoy a salvo» (`a_salvo`). Se guardan el nombre y la dirección (chat de Telegram o teléfono) tal como
  * estaban en ese momento, así el registro no cambia si después se edita o elimina el contacto.
  */
-export const alertDeliveries = sqliteTable(
+export const alertDeliveries = pgTable(
   'alert_deliveries',
   {
     id: text('id').primaryKey(),
@@ -126,15 +127,33 @@ export const alertDeliveries = sqliteTable(
 export type DeliveryRow = typeof alertDeliveries.$inferSelect;
 
 /** Ajustes de la alerta: una fila por usuaria. */
-export const settings = sqliteTable('settings', {
+export const settings = pgTable('settings', {
   userId: text('user_id')
     .primaryKey()
     .references(() => users.id, { onDelete: 'cascade' }),
   alertMessage: text('alert_message').notNull(),
-  shareLocation: integer('share_location', { mode: 'boolean' }).notNull(),
-  notifyAuthorities: integer('notify_authorities', { mode: 'boolean' }).notNull(),
+  shareLocation: boolean('share_location').notNull(),
+  notifyAuthorities: boolean('notify_authorities').notNull(),
   holdDuration: text('hold_duration', { enum: HOLD_DURATIONS }).notNull(),
 });
+
+/**
+ * Enlaces para restablecer la contraseña («¿Olvidaste tu contraseña?»). Como en `sessions`, el id es el
+ * SHA-256 del token: el token solo viaja en el correo. Sirven una vez (se borran al usarse) y caducan
+ * a los 30 minutos (ver src/lib/passwordResets.ts).
+ */
+export const passwordResets = pgTable(
+  'password_resets',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    createdAt: text('created_at').notNull(),
+    expiresAt: text('expires_at').notNull(),
+  },
+  (t) => [index('password_resets_user_idx').on(t.userId)],
+);
 
 export type UserRow = typeof users.$inferSelect;
 export type ContactRow = typeof contacts.$inferSelect;
