@@ -45,7 +45,11 @@ export function parseInput<S extends z.ZodType>(schema: S, data: unknown): z.out
   return result.data;
 }
 
-/** true si el error es una violación de UNIQUE de SQLite (p. ej. teléfono repetido por una carrera). */
+/**
+ * true si el error es una violación de UNIQUE de PostgreSQL (código 23505), p. ej. teléfono repetido por
+ * una carrera. Drizzle envuelve los errores del driver en DrizzleQueryError: el original va en `cause`.
+ */
 export function isUniqueViolation(error: unknown): boolean {
-  return (error as { code?: string } | null)?.code === 'SQLITE_CONSTRAINT_UNIQUE';
+  const e = error as { code?: string; cause?: { code?: string } } | null;
+  return e?.code === '23505' || e?.cause?.code === '23505';
 }

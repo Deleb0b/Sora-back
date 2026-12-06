@@ -7,11 +7,12 @@ import { seed } from './db/seed.js';
 import { webhookSecret } from './notifications/telegramBot.js';
 
 const db = createDb(config.databaseUrl);
-runMigrations(db);
+await runMigrations(db);
 
-// Plan gratis de Render: la base se borra en cada reinicio. Con SEED_DEMO_IF_EMPTY=true se recargan
-// las cuentas de demostración para que la demo siempre tenga con qué entrar.
-if (config.seedDemoIfEmpty && (db.select({ n: count() }).from(users).get()?.n ?? 0) === 0) {
+// Con SEED_DEMO_IF_EMPTY=true, si la base está vacía (p. ej. recién creada en Neon) se cargan las cuentas de
+// demostración para que la demo tenga con qué entrar. Con datos ya guardados no hace nada.
+const [{ n: userCount } = { n: 0 }] = await db.select({ n: count() }).from(users);
+if (config.seedDemoIfEmpty && userCount === 0) {
   await seed(db);
   console.log('Base vacía: se cargaron las cuentas de demostración.');
 }
@@ -27,7 +28,7 @@ const app = await buildApp({
 
 const shutdown = async () => {
   await app.close();
-  db.close();
+  await db.close();
   process.exit(0);
 };
 process.on('SIGINT', shutdown);
@@ -37,7 +38,7 @@ try {
   await app.listen({ port: config.port, host: config.host });
 } catch (error) {
   app.log.error(error);
-  db.close();
+  await db.close();
   process.exit(1);
 }
 

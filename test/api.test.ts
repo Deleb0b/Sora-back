@@ -1,17 +1,21 @@
 import assert from 'node:assert/strict';
-import { afterEach, beforeEach, describe, it } from 'node:test';
+import { after, afterEach, before, beforeEach, describe, it } from 'node:test';
 import type { FastifyInstance } from 'fastify';
 import { buildApp } from '../src/app.js';
-import { createDb, runMigrations, type Db } from '../src/db/client.js';
+import type { Db } from '../src/db/client.js';
+import { passwordResets } from '../src/db/schema.js';
 import { DEMO_PASSWORD, DEMO_USERS, seed } from '../src/db/seed.js';
 import { alertPageSchema, alertSchema } from '../src/schemas/alert.schema.js';
 import { authResponseSchema, updateAccountInputSchema } from '../src/schemas/auth.schema.js';
 import { contactInputSchema, contactListSchema, contactSchema } from '../src/schemas/contact.schema.js';
 import { settingsSchema } from '../src/schemas/settings.schema.js';
 import { TelegramError, type TelegramApi } from '../src/notifications/telegram.js';
+import type { Email, Mailer } from '../src/notifications/email.js';
+import { createTestDb } from './db.js';
 
 /**
- * Pruebas de la API contra una base SQLite en memoria con los datos de demostración.
+ * Pruebas de la API contra PostgreSQL en memoria (PGlite) con los datos de demostración.
+ * La base se crea una vez por archivo y se vuelve a sembrar antes de cada prueba.
  * Las respuestas se validan con los mismos esquemas que usa el front.
  * Salvo en las pruebas de cuentas, las peticiones van con la sesión de demo@sora.app.
  */
@@ -42,6 +46,21 @@ function fakeTelegram() {
 }
 
 let tg: ReturnType<typeof fakeTelegram>;
+
+/** Correo falso: guarda los correos enviados. */
+function fakeMailer() {
+  const sent: Email[] = [];
+  const mailer: Mailer = { send: async (email) => void sent.push(email) };
+  /** Token del último enlace enviado a `to` (va en el fragmento #token=… del enlace). */
+  const lastToken = (to: string) => {
+    const email = sent.filter((e) => e.to === to).at(-1);
+    return email ? new URLSearchParams(new URL(email.text.match(/https?:\/\/\S+/)![0]).hash.slice(1)).get('token') : null;
+  };
+  return { mailer, sent, lastToken };
+}
+
+let mail: ReturnType<typeof fakeMailer>;
+const APP_URL = 'https://sora.test';
 const WEBHOOK_SECRET = 'secreto-de-prueba';
 
 /** Simula que Telegram nos manda un mensaje privado de `chatId`. */
@@ -79,19 +98,32 @@ async function login(email: string, password = DEMO_PASSWORD) {
   return authResponseSchema.parse(res.json()).token;
 }
 
+before(async () => {
+  db = await createTestDb();
+});
+
+after(async () => {
+  await db.close();
+});
+
 beforeEach(async () => {
-  db = createDb(':memory:');
-  runMigrations(db);
   await seed(db);
   tg = fakeTelegram();
+  mail = fakeMailer();
   // WhatsApp desactivado («en proceso»), como en el servidor por defecto.
-  app = await buildApp({ db, telegram: tg.api, whatsapp: null, telegramWebhookSecret: WEBHOOK_SECRET });
+  app = await buildApp({
+    db,
+    telegram: tg.api,
+    whatsapp: null,
+    telegramWebhookSecret: WEBHOOK_SECRET,
+    mailer: mail.mailer,
+    appUrl: APP_URL,
+  });
   token = await login(DEMO_USERS.demo.email);
 });
 
 afterEach(async () => {
   await app.close();
-  db.close();
 });
 
 describe('cuentas y sesión', () => {
@@ -157,6 +189,112 @@ describe('cuentas y sesión', () => {
     assert.equal(res.statusCode, 429);
     assert.match(res.json().message, /Demasiados intentos/);
     await limitedApp.close();
+  });
+});
+
+describe('recuperar la contraseña', () => {
+  const forgot = (email: string) => callAs(null, 'POST', '/auth/password/forgot', { email });
+  const reset = (resetToken: string | null, password = 'contraseña-nueva-1') =>
+    callAs(null, 'POST', '/auth/password/reset', { token: resetToken, password });
+  const demoEmail = DEMO_USERS.demo.email;
+
+  it('manda un enlace al correo de la cuenta y responde 204', async () => {
+    const res = await forgot('  DEMO@Sora.app ');
+    assert.equal(res.statusCode, 204);
+    assert.equal(res.body, '');
+    assert.equal(mail.sent.length, 1);
+    const [email] = mail.sent;
+    assert.equal(email!.to, demoEmail);
+    assert.match(email!.subject, /contraseña/);
+    assert.match(email!.text, /Hola, Demo Sora:/);
+    assert.match(email!.text, new RegExp(`^${APP_URL}/restablecer-contrasena#token=[A-Za-z0-9_-]{43}$`, 'm'));
+    assert.match(email!.html, /restablecer-contrasena#token=/);
+  });
+
+  it('con un correo sin cuenta responde igual y no manda nada', async () => {
+    const res = await forgot('nadie@sora.app');
+    assert.equal(res.statusCode, 204);
+    assert.equal(mail.sent.length, 0);
+  });
+
+  it('valida el correo', async () => {
+    const res = await forgot('no-es-correo');
+    assert.equal(res.statusCode, 400);
+    assert.ok(res.json().fieldErrors.email);
+  });
+
+  it('no manda más de un correo por minuto a la misma cuenta', async () => {
+    await forgot(demoEmail);
+    assert.equal((await forgot(demoEmail)).statusCode, 204);
+    assert.equal(mail.sent.length, 1);
+  });
+
+  it('cambia la contraseña, cierra las demás sesiones y entra con la nueva', async () => {
+    const otherDevice = await login(demoEmail);
+    await forgot(demoEmail);
+
+    const res = await reset(mail.lastToken(demoEmail));
+    assert.equal(res.statusCode, 200, res.body);
+    const { user, token: newToken } = authResponseSchema.parse(res.json());
+    assert.equal(user.email, demoEmail);
+
+    // La sesión nueva sirve; las anteriores (este dispositivo y el otro) ya no.
+    assert.equal((await callAs(newToken, 'GET', '/auth/me')).statusCode, 200);
+    assert.equal((await call('GET', '/auth/me')).statusCode, 401);
+    assert.equal((await callAs(otherDevice, 'GET', '/auth/me')).statusCode, 401);
+
+    await login(demoEmail, 'contraseña-nueva-1');
+    const old = await callAs(null, 'POST', '/auth/login', { email: demoEmail, password: DEMO_PASSWORD });
+    assert.equal(old.statusCode, 401);
+  });
+
+  it('el enlace sirve una sola vez', async () => {
+    await forgot(demoEmail);
+    const resetToken = mail.lastToken(demoEmail);
+    assert.equal((await reset(resetToken)).statusCode, 200);
+    const again = await reset(resetToken, 'otra-contraseña-2');
+    assert.equal(again.statusCode, 400);
+    assert.match(again.json().message, /Pide uno nuevo/);
+  });
+
+  it('un enlace inventado o caducado no sirve (400, nunca 401)', async () => {
+    assert.equal((await reset('token-inventado')).statusCode, 400);
+
+    await forgot(demoEmail);
+    const resetToken = mail.lastToken(demoEmail);
+    await db.update(passwordResets).set({ expiresAt: new Date(Date.now() - 1000).toISOString() });
+    const res = await reset(resetToken);
+    assert.equal(res.statusCode, 400);
+    // La contraseña no cambió.
+    await login(demoEmail);
+  });
+
+  it('pedir un enlace nuevo invalida el anterior', async () => {
+    await forgot(demoEmail);
+    const first = mail.lastToken(demoEmail);
+    // Simula que pasó más de un minuto.
+    await db.update(passwordResets).set({ createdAt: new Date(Date.now() - 120_000).toISOString() });
+    await forgot(demoEmail);
+    const second = mail.lastToken(demoEmail);
+    assert.notEqual(first, second);
+    assert.equal((await reset(first)).statusCode, 400);
+    assert.equal((await reset(second)).statusCode, 200);
+  });
+
+  it('valida la contraseña nueva y no gasta el enlace', async () => {
+    await forgot(demoEmail);
+    const resetToken = mail.lastToken(demoEmail);
+    const res = await reset(resetToken, 'corta');
+    assert.equal(res.statusCode, 400);
+    assert.ok(res.json().fieldErrors.password);
+    assert.equal((await reset(resetToken)).statusCode, 200);
+  });
+
+  it('sin correo configurado responde igual y no falla', async () => {
+    const noMail = await buildApp({ db, telegram: null, whatsapp: null, mailer: null });
+    const res = await noMail.inject({ method: 'POST', url: '/auth/password/forgot', payload: { email: demoEmail } });
+    assert.equal(res.statusCode, 204);
+    await noMail.close();
   });
 });
 

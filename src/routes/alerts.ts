@@ -2,7 +2,7 @@ import { and, count, desc, eq, inArray, isNotNull, lt, or } from 'drizzle-orm';
 import type { FastifyPluginCallback } from 'fastify';
 import { z } from 'zod';
 import { LIMITS } from '../config.js';
-import type { Db } from '../db/client.js';
+import type { Db, Queryable } from '../db/client.js';
 import { alertDeliveries, alerts, contacts, users, type AlertRow } from '../db/schema.js';
 import { HttpError, notFound, parseInput } from '../lib/errors.js';
 import { createId } from '../lib/ids.js';
@@ -55,15 +55,14 @@ type IdParams = { id: string };
 
 export const alertsRoutes: FastifyPluginCallback<{ db: Db; notifier: AlertNotifier }> = (app, { db, notifier }, done) => {
   /** Resumen de los avisos de cada alerta (solo los del aviso inicial, no los de «a salvo»). */
-  function summaries(alertIds: string[]): Map<string, DeliverySummary> {
+  async function summaries(alertIds: string[]): Promise<Map<string, DeliverySummary>> {
     const result = new Map<string, DeliverySummary>();
     if (alertIds.length === 0) return result;
-    const rows = db
+    const rows = await db
       .select({ alertId: alertDeliveries.alertId, status: alertDeliveries.status, n: count() })
       .from(alertDeliveries)
       .where(and(inArray(alertDeliveries.alertId, alertIds), eq(alertDeliveries.kind, 'alerta')))
-      .groupBy(alertDeliveries.alertId, alertDeliveries.status)
-      .all();
+      .groupBy(alertDeliveries.alertId, alertDeliveries.status);
     for (const { alertId, status, n } of rows) {
       const s = result.get(alertId) ?? { enviados: 0, fallidos: 0, pendientes: 0 };
       if (status === 'enviado') s.enviados += n;
@@ -74,25 +73,28 @@ export const alertsRoutes: FastifyPluginCallback<{ db: Db; notifier: AlertNotifi
     return result;
   }
 
-  const senderInfo = (userId: string): SenderInfo => {
-    const user = db.select({ name: users.name, phone: users.phone }).from(users).where(eq(users.id, userId)).get();
+  const summaryOf = async (alertId: string) => (await summaries([alertId])).get(alertId) ?? null;
+
+  const senderInfo = async (userId: string): Promise<SenderInfo> => {
+    const [user] = await db.select({ name: users.name, phone: users.phone }).from(users).where(eq(users.id, userId)).limit(1);
     if (!user) throw new HttpError(401, 'Tu sesión terminó. Vuelve a entrar.');
     return user;
   };
 
   /** Contactos que reciben avisos: los vinculados a Telegram (el teléfono está «en proceso»). */
-  const reachableCount = (userId: string) =>
-    db
+  const reachableCount = async (q: Queryable, userId: string) => {
+    const [row] = await q
       .select({ n: count() })
       .from(contacts)
-      .where(and(eq(contacts.userId, userId), isNotNull(contacts.telegramChatId)))
-      .get()?.n ?? 0;
+      .where(and(eq(contacts.userId, userId), isNotNull(contacts.telegramChatId)));
+    return row?.n ?? 0;
+  };
 
   /** Crea un aviso `pendiente` por contacto y canal activo (Telegram → su chat; WhatsApp → teléfono). */
-  function queueDeliveries(userId: string, alertId: string, kind: 'alerta' | 'a_salvo', now: string) {
+  async function queueDeliveries(q: Queryable, userId: string, alertId: string, kind: 'alerta' | 'a_salvo', now: string) {
     const channels = notifier.channels;
     if (channels.length === 0) return 0;
-    const network = db.select().from(contacts).where(eq(contacts.userId, userId)).all();
+    const network = await q.select().from(contacts).where(eq(contacts.userId, userId));
     const rows = network.flatMap((c) => {
       const address: Record<DeliveryChannel, string | null> = { telegram: c.telegramChatId, whatsapp: c.phone };
       return channels
@@ -110,7 +112,7 @@ export const alertsRoutes: FastifyPluginCallback<{ db: Db; notifier: AlertNotifi
           updatedAt: now,
         }));
     });
-    if (rows.length > 0) db.insert(alertDeliveries).values(rows).run();
+    if (rows.length > 0) await q.insert(alertDeliveries).values(rows);
     return rows.length;
   }
 
@@ -119,7 +121,7 @@ export const alertsRoutes: FastifyPluginCallback<{ db: Db; notifier: AlertNotifi
     const after = cursor ? decodeCursor(cursor) : null;
     const mine = eq(alerts.userId, req.userId);
 
-    const rows = db
+    const rows = await db
       .select()
       .from(alerts)
       .where(
@@ -131,13 +133,12 @@ export const alertsRoutes: FastifyPluginCallback<{ db: Db; notifier: AlertNotifi
         ),
       )
       .orderBy(desc(alerts.createdAt), desc(alerts.id))
-      .limit(limit + 1) // uno de más para saber si hay otra página
-      .all();
+      .limit(limit + 1); // uno de más para saber si hay otra página
 
     const items = rows.slice(0, limit);
     const last = items.at(-1);
-    const total = db.select({ n: count() }).from(alerts).where(mine).get()?.n ?? 0;
-    const byAlert = summaries(items.map((a) => a.id));
+    const [{ n: total } = { n: 0 }] = await db.select({ n: count() }).from(alerts).where(mine);
+    const byAlert = await summaries(items.map((a) => a.id));
 
     return {
       items: items.map((a) => toAlert(a, byAlert.get(a.id) ?? null)),
@@ -151,8 +152,8 @@ export const alertsRoutes: FastifyPluginCallback<{ db: Db; notifier: AlertNotifi
     const { userId } = req;
     const now = new Date().toISOString();
 
-    const { row, queued } = db.transaction(() => {
-      const row = db
+    const { row, queued } = await db.transaction(async (tx) => {
+      const [row] = await tx
         .insert(alerts)
         .values({
           id: createId('alerta'),
@@ -162,15 +163,14 @@ export const alertsRoutes: FastifyPluginCallback<{ db: Db; notifier: AlertNotifi
           message: input.message,
           lat: input.location?.lat ?? null,
           lng: input.location?.lng ?? null,
-          contactsNotified: reachableCount(userId),
+          contactsNotified: await reachableCount(tx, userId),
         })
-        .returning()
-        .get();
-      return { row, queued: queueDeliveries(userId, row.id, 'alerta', now) };
+        .returning();
+      return { row: row!, queued: await queueDeliveries(tx, userId, row!.id, 'alerta', now) };
     });
 
     if (queued > 0) {
-      const sender = senderInfo(userId);
+      const sender = await senderInfo(userId);
       notifier.notify(row.id, 'alerta', (delivery) => ({
         telegram: alertTelegram({ sender, contactName: delivery.contactName, message: input.message, location: input.location, createdAt: now }),
         whatsapp: alertMessage({ sender, message: input.message, location: input.location, createdAt: now }),
@@ -182,30 +182,40 @@ export const alertsRoutes: FastifyPluginCallback<{ db: Db; notifier: AlertNotifi
 
   app.post<{ Params: IdParams }>('/alerts/:id/resolve', async (req): Promise<SosAlert> => {
     const { userId } = req;
-    const current = db
-      .select()
-      .from(alerts)
-      .where(and(eq(alerts.userId, userId), eq(alerts.id, req.params.id)))
-      .get();
-    if (!current) throw notFound('Esta alerta ya no existe.');
-
-    // Idempotente: pulsar «Estoy a salvo» dos veces (o un reintento sin conexión) no reenvía nada.
-    if (current.status !== 'enviada') return toAlert(current, summaries([current.id]).get(current.id) ?? null);
-
     const now = new Date().toISOString();
-    const { row, queued } = db.transaction(() => {
-      const row = db.update(alerts).set({ status: 'resuelta' }).where(eq(alerts.id, current.id)).returning().get()!;
-      return { row, queued: queueDeliveries(userId, row.id, 'a_salvo', now) };
+
+    // Solo pasa de `enviada` a `resuelta` una vez (UPDATE … WHERE status = 'enviada'): si llegan dos
+    // peticiones a la vez (doble toque o reintento sin conexión), solo una avisa a la red.
+    const result = await db.transaction(async (tx) => {
+      const [row] = await tx
+        .update(alerts)
+        .set({ status: 'resuelta' })
+        .where(and(eq(alerts.userId, userId), eq(alerts.id, req.params.id), eq(alerts.status, 'enviada')))
+        .returning();
+      if (!row) return null;
+      return { row, queued: await queueDeliveries(tx, userId, row.id, 'a_salvo', now) };
     });
 
+    if (!result) {
+      // Ya estaba resuelta (o cancelada): idempotente, no reenvía nada. O no existe / es de otra cuenta.
+      const [current] = await db
+        .select()
+        .from(alerts)
+        .where(and(eq(alerts.userId, userId), eq(alerts.id, req.params.id)))
+        .limit(1);
+      if (!current) throw notFound('Esta alerta ya no existe.');
+      return toAlert(current, await summaryOf(current.id));
+    }
+
+    const { row, queued } = result;
     if (queued > 0) {
-      const sender = senderInfo(userId);
+      const sender = await senderInfo(userId);
       notifier.notify(row.id, 'a_salvo', (delivery) => ({
         telegram: safeTelegram({ sender, contactName: delivery.contactName, resolvedAt: now }),
         whatsapp: safeMessage({ sender, resolvedAt: now }),
       }));
     }
-    return toAlert(row, summaries([row.id]).get(row.id) ?? null);
+    return toAlert(row, await summaryOf(row.id));
   });
 
   done();

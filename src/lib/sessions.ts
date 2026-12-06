@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { and, eq, lt } from 'drizzle-orm';
-import type { Db } from '../db/client.js';
+import type { Queryable } from '../db/client.js';
 import { sessions } from '../db/schema.js';
 
 /**
@@ -15,47 +15,50 @@ const DAY = 24 * 60 * 60 * 1000;
 export const SESSION_TTL_MS = 90 * DAY;
 const RENEW_WHEN_LEFT_MS = 60 * DAY;
 
-const hashToken = (token: string) => createHash('sha256').update(token).digest('hex');
+/** SHA-256 en hex. Se usa para los tokens de sesión y los de restablecer contraseña. */
+export const hashToken = (token: string) => createHash('sha256').update(token).digest('hex');
 
-export function createSession(db: Db, userId: string, now = new Date()): string {
+/** `db` puede ser una transacción (p. ej. al restablecer la contraseña). */
+export async function createSession(db: Queryable, userId: string, now = new Date()): Promise<string> {
   const token = randomBytes(32).toString('base64url');
   // Aprovechar para limpiar las sesiones vencidas de esta usuaria.
-  db.delete(sessions)
-    .where(and(eq(sessions.userId, userId), lt(sessions.expiresAt, now.toISOString())))
-    .run();
-  db.insert(sessions)
-    .values({
-      id: hashToken(token),
-      userId,
-      createdAt: now.toISOString(),
-      expiresAt: new Date(now.getTime() + SESSION_TTL_MS).toISOString(),
-    })
-    .run();
+  await db.delete(sessions).where(and(eq(sessions.userId, userId), lt(sessions.expiresAt, now.toISOString())));
+  await db.insert(sessions).values({
+    id: hashToken(token),
+    userId,
+    createdAt: now.toISOString(),
+    expiresAt: new Date(now.getTime() + SESSION_TTL_MS).toISOString(),
+  });
   return token;
 }
 
 /** Devuelve el id de la usuaria si el token es válido (y renueva la sesión si hace falta). */
-export function resolveSession(db: Db, token: string, now = new Date()): string | null {
+export async function resolveSession(db: Queryable, token: string, now = new Date()): Promise<string | null> {
   const id = hashToken(token);
-  const session = db.select().from(sessions).where(eq(sessions.id, id)).get();
+  const [session] = await db.select().from(sessions).where(eq(sessions.id, id)).limit(1);
   if (!session) return null;
 
   const expiresAt = new Date(session.expiresAt).getTime();
   if (expiresAt <= now.getTime()) {
-    db.delete(sessions).where(eq(sessions.id, id)).run();
+    await db.delete(sessions).where(eq(sessions.id, id));
     return null;
   }
   if (expiresAt - now.getTime() < RENEW_WHEN_LEFT_MS) {
-    db.update(sessions)
+    await db
+      .update(sessions)
       .set({ expiresAt: new Date(now.getTime() + SESSION_TTL_MS).toISOString() })
-      .where(eq(sessions.id, id))
-      .run();
+      .where(eq(sessions.id, id));
   }
   return session.userId;
 }
 
-export function deleteSession(db: Db, token: string) {
-  db.delete(sessions).where(eq(sessions.id, hashToken(token))).run();
+export async function deleteSession(db: Queryable, token: string) {
+  await db.delete(sessions).where(eq(sessions.id, hashToken(token)));
+}
+
+/** Cierra todas las sesiones de una usuaria (p. ej. al cambiar la contraseña con un enlace del correo). */
+export async function deleteAllSessions(db: Queryable, userId: string) {
+  await db.delete(sessions).where(eq(sessions.userId, userId));
 }
 
 /** Lee el token de `Authorization: Bearer <token>`. */

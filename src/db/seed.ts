@@ -6,7 +6,7 @@ import { newLinkToken } from '../notifications/telegramBot.js';
 import type { SosAlert } from '../schemas/alert.schema.js';
 import { createDb, runMigrations, type Db } from './client.js';
 import { DEFAULT_SETTINGS } from './defaults.js';
-import { alerts, contacts, sessions, settings, users, type AlertRow, type ContactRow } from './schema.js';
+import { alerts, contacts, passwordResets, sessions, settings, users, type AlertRow, type ContactRow } from './schema.js';
 
 /**
  * Datos de demostración (los mismos que la API simulada del front, src/mocks/db.ts):
@@ -17,7 +17,7 @@ import { alerts, contacts, sessions, settings, users, type AlertRow, type Contac
  * Son credenciales de desarrollo: NUNCA se cargan en producción.
  *
  *   npm run db:seed    borra todos los datos y carga estos
- *   npm run db:reset   además borra las tablas y aplica las migraciones desde cero
+ *   npm run db:reset   además borra todas las tablas (schemas public y drizzle) y aplica las migraciones desde cero
  */
 
 export const DEMO_PASSWORD = 'sora1234';
@@ -63,27 +63,24 @@ export async function seed(db: Db) {
   const createdAt = minutesAgo(60 * 24 * 60);
   const { demo, prueba } = DEMO_USERS;
 
-  db.transaction((tx) => {
-    for (const table of [sessions, alerts, contacts, settings, users]) tx.delete(table).run();
-    tx.insert(users)
-      .values([demo, prueba].map((u) => ({ ...u, passwordHash, createdAt })))
-      .run();
-    tx.insert(settings)
-      .values([demo, prueba].map((u) => ({ userId: u.id, ...DEFAULT_SETTINGS })))
-      .run();
-    tx.insert(contacts).values(demoContacts(demo.id)).run();
-    tx.insert(alerts).values(demoAlerts(demo.id)).run();
+  await db.transaction(async (tx) => {
+    // alert_deliveries se borra en cascada con alerts.
+    for (const table of [passwordResets, sessions, alerts, contacts, settings, users]) await tx.delete(table);
+    await tx.insert(users).values([demo, prueba].map((u) => ({ ...u, passwordHash, createdAt })));
+    await tx.insert(settings).values([demo, prueba].map((u) => ({ userId: u.id, ...DEFAULT_SETTINGS })));
+    await tx.insert(contacts).values(demoContacts(demo.id));
+    await tx.insert(alerts).values(demoAlerts(demo.id));
   });
 }
 
-/** Borra TODAS las tablas (incluida la de migraciones) para volver a crearlas. */
-function dropAllTables(db: Db) {
-  const tables = db.all<{ name: string }>(
-    sql`select name from sqlite_master where type = 'table' and name not like 'sqlite_%'`,
-  );
-  db.run(sql`pragma foreign_keys = off`);
-  for (const { name } of tables) db.run(sql.raw(`drop table if exists "${name.replaceAll('"', '""')}"`));
-  db.run(sql`pragma foreign_keys = on`);
+/**
+ * Borra TODAS las tablas (incluido el registro de migraciones de Drizzle, en el schema `drizzle`) para
+ * volver a crearlas. Solo para desarrollo: nunca contra la base de producción.
+ */
+async function dropAllTables(db: Db) {
+  await db.execute(sql`drop schema if exists drizzle cascade`);
+  await db.execute(sql`drop schema if exists public cascade`);
+  await db.execute(sql`create schema public`);
 }
 
 // Ejecutado directamente: `npm run db:seed` o `npm run db:reset` (con --reset).
@@ -93,10 +90,10 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
     process.exit(1);
   }
   const db = createDb(config.databaseUrl);
-  if (process.argv.includes('--reset')) dropAllTables(db);
-  runMigrations(db);
+  if (process.argv.includes('--reset')) await dropAllTables(db);
+  await runMigrations(db);
   await seed(db);
-  db.close();
-  console.log(`Datos de demostración cargados en ${config.databaseUrl}`);
+  await db.close();
+  console.log('Datos de demostración cargados.');
   console.log(`Cuentas: ${DEMO_USERS.demo.email} y ${DEMO_USERS.prueba.email} (contraseña: ${DEMO_PASSWORD})`);
 }
