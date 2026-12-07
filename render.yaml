@@ -2,6 +2,11 @@
 # En Render: New → Blueprint → elegir el repo Sora-back. Crea el servicio con esta configuración y pide
 # las variables marcadas con `sync: false` (secretos que no van en el repo).
 #
+# Plan gratis:
+# - La base de datos es PostgreSQL en Neon (DATABASE_URL), así que los datos ya no se pierden al reiniciar.
+#   Con SEED_DEMO_IF_EMPTY=true se cargan las cuentas de demostración solo si la base está vacía.
+# - El servicio se duerme tras ~15 min sin peticiones y tarda ~1 min en despertar. Un «ping» externo a
+#   /health cada 10 min lo mantiene despierto (ver README).
 services:
   - type: web
     name: sora-back
@@ -23,7 +28,17 @@ services:
       - key: LOG_LEVEL
         value: info
       # Secretos y datos que se escriben en el panel de Render al crear el servicio:
+      # Cadena de conexión de Neon (rama de producción), con ?sslmode=require
       - key: DATABASE_URL
+        sync: false
+      # Correo para recuperar la contraseña (https://resend.com/api-keys)
+      - key: RESEND_API_KEY
+        sync: false
+      # Remitente con el dominio verificado en Resend, p. ej. Sora <no-responder@tudominio.com>
+      - key: EMAIL_FROM
+        sync: false
+      # Dominio del front: los enlaces de los correos apuntan aquí, p. ej. https://sora-front.vercel.app
+      - key: APP_URL
         sync: false
       - key: TELEGRAM_BOT_TOKEN
         sync: false
