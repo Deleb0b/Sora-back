@@ -2,11 +2,6 @@
 # En Render: New → Blueprint → elegir el repo Sora-back. Crea el servicio con esta configuración y pide
 # las variables marcadas con `sync: false` (secretos que no van en el repo).
 #
-# Plan gratis, SOLO PARA DEMO:
-# - El disco no es persistente: la base SQLite se borra en cada reinicio o publicación. Con
-#   SEED_DEMO_IF_EMPTY=true se recargan solas las cuentas de demostración.
-# - El servicio se duerme tras ~15 min sin peticiones y tarda ~1 min en despertar. Un «ping» externo a
-#   /health cada 10 min lo mantiene despierto (ver README).
 services:
   - type: web
     name: sora-back
@@ -23,13 +18,13 @@ services:
         value: production
       - key: NODE_VERSION
         value: "22"
-      - key: DATABASE_URL
-        value: sora.db
       - key: SEED_DEMO_IF_EMPTY
         value: "true"
       - key: LOG_LEVEL
         value: info
       # Secretos y datos que se escriben en el panel de Render al crear el servicio:
+      - key: DATABASE_URL
+        sync: false
       - key: TELEGRAM_BOT_TOKEN
         sync: false
       - key: TELEGRAM_BOT_USERNAME
