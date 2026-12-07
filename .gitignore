@@ -4,7 +4,7 @@ dist
 *.local
 *.log
 
-# Base de datos local de desarrollo
+# Bases SQLite viejas (antes de migrar a PostgreSQL)
 *.db
 *.db-journal
 *.db-wal

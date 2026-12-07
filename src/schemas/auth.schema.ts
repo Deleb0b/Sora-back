@@ -29,14 +29,31 @@ export const nameSchema = z
   .min(2, 'Tu nombre debe tener al menos 2 letras.')
   .max(40, 'Tu nombre no puede pasar de 40 caracteres.');
 
+/** Contraseña nueva (crear cuenta o restablecerla): mismas reglas en los dos lugares. */
+export const newPasswordSchema = z
+  .string()
+  .min(PASSWORD_MIN, `La contraseña debe tener al menos ${PASSWORD_MIN} caracteres.`)
+  .max(PASSWORD_MAX, 'La contraseña es demasiado larga.');
+
 /** Datos para crear una cuenta. */
 export const registerInputSchema = z.object({
   name: nameSchema,
   email: emailSchema,
-  password: z
-    .string()
-    .min(PASSWORD_MIN, `La contraseña debe tener al menos ${PASSWORD_MIN} caracteres.`)
-    .max(PASSWORD_MAX, 'La contraseña es demasiado larga.'),
+  password: newPasswordSchema,
+});
+
+/** «¿Olvidaste tu contraseña?»: el correo al que se manda el enlace. */
+export const forgotPasswordInputSchema = z.object({
+  email: emailSchema,
+});
+
+/**
+ * Restablecer la contraseña con el enlace del correo. El token viene en el enlace (no lo escribe la
+ * usuaria); si falta, el formulario ni se muestra.
+ */
+export const resetPasswordInputSchema = z.object({
+  token: z.string().trim().min(1, 'El enlace no es válido. Pide uno nuevo.').max(200, 'El enlace no es válido. Pide uno nuevo.'),
+  password: newPasswordSchema,
 });
 
 /**
@@ -84,6 +101,10 @@ export type LoginFormValues = z.input<typeof loginInputSchema>;
 export type LoginInput = z.output<typeof loginInputSchema>;
 export type RegisterFormValues = z.input<typeof registerInputSchema>;
 export type RegisterInput = z.output<typeof registerInputSchema>;
+export type ForgotPasswordFormValues = z.input<typeof forgotPasswordInputSchema>;
+export type ForgotPasswordInput = z.output<typeof forgotPasswordInputSchema>;
+export type ResetPasswordFormValues = z.input<typeof resetPasswordInputSchema>;
+export type ResetPasswordInput = z.output<typeof resetPasswordInputSchema>;
 export type UpdateAccountFormValues = z.input<typeof updateAccountInputSchema>;
 export type UpdateAccountInput = z.output<typeof updateAccountInputSchema>;
 export type User = z.infer<typeof userSchema>;

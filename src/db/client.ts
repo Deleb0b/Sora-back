@@ -1,22 +1,36 @@
-import Database from 'better-sqlite3';
-import { drizzle } from 'drizzle-orm/better-sqlite3';
-import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
+import { drizzle, type NodePgDatabase } from 'drizzle-orm/node-postgres';
+import { migrate } from 'drizzle-orm/node-postgres/migrator';
+import type { PgDatabase, PgQueryResultHKT } from 'drizzle-orm/pg-core';
 import { fileURLToPath } from 'node:url';
+import pg from 'pg';
 import * as schema from './schema.js';
 
-const MIGRATIONS_FOLDER = fileURLToPath(new URL('../../drizzle', import.meta.url));
+export const MIGRATIONS_FOLDER = fileURLToPath(new URL('../../drizzle', import.meta.url));
 
-export function createDb(url: string) {
-  const sqlite = new Database(url);
-  sqlite.pragma('journal_mode = WAL');
-  sqlite.pragma('foreign_keys = ON');
-  const db = drizzle(sqlite, { schema });
-  return Object.assign(db, { close: () => sqlite.close() });
+/**
+ * Lo que necesitan las rutas para consultar: la base o una transacción (`db.transaction(async (tx) => …)`).
+ * Es el tipo común a node-postgres (servidor) y PGlite (pruebas, ver test/db.ts).
+ */
+export type Queryable = PgDatabase<PgQueryResultHKT, typeof schema>;
+
+export type Db = Queryable & { close: () => Promise<void> };
+
+/**
+ * Conexión a PostgreSQL (Neon en producción) con un pool de node-postgres.
+ * `url` es la cadena de conexión de Neon, p. ej. `postgresql://usuario:clave@ep-xxx-pooler.neon.tech/sora?sslmode=require`.
+ */
+export function createDb(url: string): Db {
+  if (!url) {
+    throw new Error(
+      'Falta DATABASE_URL: la cadena de conexión de PostgreSQL (Neon). Ver .env.example y la sección «Base de datos» del README.',
+    );
+  }
+  const pool = new pg.Pool({ connectionString: url, max: 10, idleTimeoutMillis: 30_000 });
+  const db = drizzle(pool, { schema });
+  return Object.assign(db, { close: () => pool.end() });
 }
 
-export type Db = ReturnType<typeof createDb>;
-
 /** Aplica las migraciones pendientes de la carpeta `drizzle/`. */
-export function runMigrations(db: Db) {
-  migrate(db, { migrationsFolder: MIGRATIONS_FOLDER });
+export async function runMigrations(db: Db) {
+  await migrate(db as unknown as NodePgDatabase<typeof schema>, { migrationsFolder: MIGRATIONS_FOLDER });
 }

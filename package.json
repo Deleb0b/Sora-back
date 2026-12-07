@@ -30,8 +30,9 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@types/better-sqlite3": "^9.6.0",
+    "@electric-sql/pglite": "^0.3.14",
     "@types/node": "^26.6.11",
+    "@types/pg": "^8.15.6",
     "drizzle-kit": "^0.31.11",
     "oxlint": "^1.96.0",
     "tsx": "^4.23.15",

@@ -66,11 +66,10 @@ export class AlertNotifier {
   }
 
   private async sendPending(alertId: string, kind: DeliveryKind, build: (delivery: DeliveryRow) => DeliveryContent) {
-    const pending = this.db
+    const pending = await this.db
       .select()
       .from(alertDeliveries)
-      .where(and(eq(alertDeliveries.alertId, alertId), eq(alertDeliveries.kind, kind), eq(alertDeliveries.status, 'pendiente')))
-      .all();
+      .where(and(eq(alertDeliveries.alertId, alertId), eq(alertDeliveries.kind, kind), eq(alertDeliveries.status, 'pendiente')));
 
     await Promise.all(pending.map((delivery) => this.deliver(delivery, build(delivery))));
   }
@@ -79,26 +78,24 @@ export class AlertNotifier {
     const now = () => new Date().toISOString();
     try {
       const providerId = await this.sendOne(delivery, content);
-      this.db
+      await this.db
         .update(alertDeliveries)
         .set({ status: 'enviado', providerId, error: null, updatedAt: now() })
-        .where(eq(alertDeliveries.id, delivery.id))
-        .run();
+        .where(eq(alertDeliveries.id, delivery.id));
     } catch (error) {
       const known = error instanceof TelegramError || error instanceof WhatsAppError;
       let message = known ? error.message : 'Error inesperado al enviar.';
       if (error instanceof TelegramError && error.blocked && this.senders.telegram) {
-        this.senders.telegram.unlinkByChat(delivery.address);
+        await this.senders.telegram.unlinkByChat(delivery.address);
         message = 'El contacto bloqueó al bot o borró el chat: hay que volver a vincularlo.';
       }
       // Sin el chat ni el teléfono completos en los logs: son datos personales.
       this.log.warn({ alertId: delivery.alertId, channel: delivery.channel, to: `…${delivery.address.slice(-4)}` }, `Aviso fallido: ${message}`);
       if (!known) this.log.error({ err: error }, 'error inesperado al enviar un aviso');
-      this.db
+      await this.db
         .update(alertDeliveries)
         .set({ status: 'fallido', error: message, updatedAt: now() })
-        .where(eq(alertDeliveries.id, delivery.id))
-        .run();
+        .where(eq(alertDeliveries.id, delivery.id));
     }
   }
 

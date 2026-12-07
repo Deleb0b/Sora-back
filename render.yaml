@@ -9,7 +9,7 @@ services:
     plan: free
     # NODE_ENV=production haría que npm ci omitiera TypeScript (devDependency) y el build fallaría.
     buildCommand: npm ci --include=dev && npm run build
-    # Aplica las migraciones al arrancar y registra el webhook de Telegram (RENDER_EXTERNAL_URL).
+    # Aplica las migraciones en Neon al arrancar y registra el webhook de Telegram (RENDER_EXTERNAL_URL).
     startCommand: npm start
     healthCheckPath: /health
     autoDeploy: true

@@ -8,6 +8,7 @@ import { AlertNotifier } from './notifications/alertNotifier.js';
 import { createDryRunTelegramApi, createTelegramApi, type TelegramApi } from './notifications/telegram.js';
 import { TelegramBot, webhookSecret } from './notifications/telegramBot.js';
 import { createDryRunSender, createTwilioSender, type WhatsAppSender } from './notifications/whatsapp.js';
+import { createDryRunMailer, createResendMailer, type Mailer } from './notifications/email.js';
 import { alertsRoutes } from './routes/alerts.js';
 import { authRoutes, requireAuth } from './routes/auth.js';
 import { contactsRoutes } from './routes/contacts.js';
@@ -28,6 +29,10 @@ interface BuildAppOptions {
   whatsapp?: WhatsAppSender | null;
   /** Secreto que Telegram manda en cada petición al webhook. Por defecto, derivado del token del bot. */
   telegramWebhookSecret?: string;
+  /** Correo (recuperar contraseña). Por defecto sale del .env; `null` lo desactiva. Las pruebas pasan uno falso. */
+  mailer?: Mailer | null;
+  /** URL pública del front para los enlaces de los correos. */
+  appUrl?: string;
 }
 
 declare module 'fastify' {
@@ -37,17 +42,23 @@ declare module 'fastify' {
   }
 }
 
-/** Telegram si hay token; WhatsApp solo si está activado («en proceso»). En dry-run no se envía nada. */
-function defaults(log: FastifyBaseLogger): { telegram: TelegramApi | null; whatsapp: WhatsAppSender | null } {
+/**
+ * Telegram si hay token; WhatsApp solo si está activado («en proceso»). En dry-run no se envía nada.
+ * Correo: Resend si hay RESEND_API_KEY; sin ella, al log en desarrollo y desactivado en producción.
+ */
+function defaults(log: FastifyBaseLogger): { telegram: TelegramApi | null; whatsapp: WhatsAppSender | null; mailer: Mailer | null } {
   if (config.dryRun) {
     return {
       telegram: createDryRunTelegramApi(log, config.telegram.dryRunUsername),
       whatsapp: config.twilio ? createDryRunSender(log) : null,
+      mailer: createDryRunMailer(log),
     };
   }
+  const { resendApiKey, from } = config.email;
   return {
     telegram: config.telegram.token ? createTelegramApi(config.telegram.token) : null,
     whatsapp: config.twilio ? createTwilioSender(config.twilio) : null,
+    mailer: resendApiKey ? createResendMailer({ apiKey: resendApiKey, from }) : config.isProduction ? null : createDryRunMailer(log),
   };
 }
 
@@ -71,6 +82,8 @@ export async function buildApp({
   telegram,
   whatsapp,
   telegramWebhookSecret = config.telegram.token ? webhookSecret(config.telegram.token) : '',
+  mailer,
+  appUrl = config.appUrl,
 }: BuildAppOptions) {
   const app = Fastify({ logger });
 
@@ -134,8 +147,13 @@ export async function buildApp({
     return reply.code(200).send({ ok: true });
   });
 
-  // Públicas: crear cuenta y entrar.
-  await app.register(authRoutes, { db, rateLimitMax: authRateLimitMax });
+  // Públicas: crear cuenta, entrar y recuperar la contraseña.
+  await app.register(authRoutes, {
+    db,
+    rateLimitMax: authRateLimitMax,
+    mailer: mailer === undefined ? fallback.mailer : mailer,
+    appUrl,
+  });
 
   // Protegidas: todo lo demás exige sesión y solo ve los datos de su usuaria.
   await app.register(async (scope) => {

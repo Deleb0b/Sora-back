@@ -125,20 +125,21 @@ export class TelegramBot {
   }
 
   private async link(chatId: string, token: string) {
-    const contact = this.db.select().from(contacts).where(eq(contacts.telegramLinkToken, token)).get();
-    if (!contact) return this.reply(chatId, botTexts.invalidLink());
-
-    this.db
+    // Se toma el token y se vincula en un solo UPDATE: si el mismo enlace llega dos veces a la vez,
+    // solo una lo usa (el enlace sirve una vez).
+    const [contact] = await this.db
       .update(contacts)
       .set({ telegramChatId: chatId, telegramLinkedAt: new Date().toISOString(), telegramLinkToken: null })
-      .where(eq(contacts.id, contact.id))
-      .run();
-    const owner = this.db.select({ name: users.name }).from(users).where(eq(users.id, contact.userId)).get();
+      .where(eq(contacts.telegramLinkToken, token))
+      .returning();
+    if (!contact) return this.reply(chatId, botTexts.invalidLink());
+
+    const [owner] = await this.db.select({ name: users.name }).from(users).where(eq(users.id, contact.userId)).limit(1);
     await this.reply(chatId, botTexts.linked(contact.name, owner?.name ?? 'una usuaria de Sora'));
   }
 
   private async unlinkChat(chatId: string) {
-    const unlinked = this.unlinkByChat(chatId);
+    const unlinked = await this.unlinkByChat(chatId);
     await this.reply(chatId, botTexts.stopped(unlinked));
   }
 
@@ -146,14 +147,13 @@ export class TelegramBot {
    * Desvincula el chat de todas las redes y les da un enlace nuevo, para poder volver a vincularse.
    * Se usa con /salir y cuando Telegram dice que el contacto bloqueó al bot.
    */
-  unlinkByChat(chatId: string): number {
-    const linked = this.db.select({ id: contacts.id }).from(contacts).where(eq(contacts.telegramChatId, chatId)).all();
+  async unlinkByChat(chatId: string): Promise<number> {
+    const linked = await this.db.select({ id: contacts.id }).from(contacts).where(eq(contacts.telegramChatId, chatId));
     for (const { id } of linked) {
-      this.db
+      await this.db
         .update(contacts)
         .set({ telegramChatId: null, telegramLinkedAt: null, telegramLinkToken: newLinkToken() })
-        .where(eq(contacts.id, id))
-        .run();
+        .where(eq(contacts.id, id));
     }
     return linked.length;
   }
